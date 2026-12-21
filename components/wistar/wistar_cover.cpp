@@ -41,6 +41,10 @@ void WistarCover::setup() {
 
   this->current_operation = cover::COVER_OPERATION_IDLE;
   this->publish_state();
+
+  // Beim globalen Empfänger-Decoder registrieren, damit empfangene
+  // Fernbedienungs-Telegramme diesem Cover zugeordnet werden können.
+  wistar_register_cover(this);
 }
 
 uint8_t WistarCover::next_counter_() {
@@ -82,6 +86,9 @@ void WistarCover::build_timings_(uint8_t command, uint8_t counter, remote_base::
 void WistarCover::send_command_(uint8_t command, uint8_t counter) {
   if (this->transmitter_ == nullptr)
     return;
+  // Kurz das Mithören unterdrücken, damit wir unsere eigene Aussendung nicht
+  // als "Fernbedienungs-Befehl" wieder einlesen.
+  wistar_note_tx();
   remote_base::RawTimings timings;
   this->build_timings_(command, counter, timings);
   auto call = this->transmitter_->transmit();
@@ -218,6 +225,210 @@ void WistarCover::pair() {
     this->send_command_(CMD_STOP, c2);
     ESP_LOGI(TAG, "ANLERNEN fertig     adresse=0x%06X", static_cast<unsigned>(this->address_));
   });
+}
+
+// --- Empfang (RX): Spiegeln der physischen Fernbedienung -------------------
+
+void WistarCover::passive_start_(cover::CoverOperation dir, float target) {
+  // Ohne Laufzeiten: nur optimistisch auf/zu setzen.
+  if (!this->has_durations_()) {
+    this->position = target;
+    this->current_operation = cover::COVER_OPERATION_IDLE;
+    this->publish_state();
+    return;
+  }
+  // Mit Laufzeiten: Positionsschätzung starten; loop() fährt bis zur Endlage
+  // und geht dort von selbst auf IDLE (kein STOPP-Funk nötig).
+  this->target_position_ = target;
+  this->current_operation = dir;
+  this->last_recompute_time_ = millis();
+  this->last_publish_time_ = millis();
+  this->publish_state();
+}
+
+void WistarCover::apply_remote_command(uint8_t command) {
+  switch (command) {
+    case CMD_HAUT:
+      ESP_LOGI(TAG, "FB AUF    -> Sync  remote=0x%06X",
+               static_cast<unsigned>(this->remote_address_));
+      this->passive_start_(cover::COVER_OPERATION_OPENING, cover::COVER_OPEN);
+      break;
+    case CMD_BAS:
+      ESP_LOGI(TAG, "FB AB     -> Sync  remote=0x%06X",
+               static_cast<unsigned>(this->remote_address_));
+      this->passive_start_(cover::COVER_OPERATION_CLOSING, cover::COVER_CLOSED);
+      break;
+    case CMD_STOP:
+      this->recompute_position_();  // aktuelle Position festhalten
+      this->current_operation = cover::COVER_OPERATION_IDLE;
+      this->save_position_();
+      this->publish_state();
+      ESP_LOGI(TAG, "FB STOPP  -> Sync  remote=0x%06X",
+               static_cast<unsigned>(this->remote_address_));
+      break;
+    case CMD_APPAIRAGE:
+      ESP_LOGI(TAG, "FB ANLERNEN empfangen  remote=0x%06X",
+               static_cast<unsigned>(this->remote_address_));
+      break;
+    default:
+      break;
+  }
+}
+
+// --- Globaler Empfänger-Decoder --------------------------------------------
+
+static const char *const RX_TAG = "wistar.rx";
+static std::vector<WistarCover *> g_wistar_covers;
+static std::vector<int32_t> g_rx_stream;
+static uint32_t g_suppress_rx_until = 0;
+
+static const char *cmd_name_(uint8_t c) {
+  switch (c) {
+    case CMD_HAUT: return "AUF";
+    case CMD_STOP: return "STOPP";
+    case CMD_BAS: return "AB";
+    case CMD_APPAIRAGE: return "ANLERNEN";
+    default: return "?";
+  }
+}
+
+void wistar_register_cover(WistarCover *cover) { g_wistar_covers.push_back(cover); }
+
+void wistar_note_tx() {
+  uint32_t until = millis() + 1000;  // TX-Burst (~0,5 s) + Sicherheitsmarge
+  if (until > g_suppress_rx_until)
+    g_suppress_rx_until = until;
+}
+
+static WistarCover *find_cover_by_remote_address_(uint32_t addr) {
+  for (auto *c : g_wistar_covers)
+    if (c->get_remote_address() != 0 && c->get_remote_address() == addr)
+      return c;
+  return nullptr;
+}
+
+void wistar_feed_rx(const std::vector<int32_t> &pulses) {
+  if (pulses.empty())
+    return;
+
+  // Rohpulse an den fortlaufenden Puffer anhängen (remote_receiver liefert das
+  // Signal in Stücken, weil die Lücken > idle sind).
+  g_rx_stream.insert(g_rx_stream.end(), pulses.begin(), pulses.end());
+  if (g_rx_stream.size() > 1200)
+    g_rx_stream.erase(g_rx_stream.begin(), g_rx_stream.begin() + (g_rx_stream.size() - 800));
+
+  for (size_t g = 0; g < g_rx_stream.size(); g++) {
+    int32_t gp = g_rx_stream[g];
+    // Sync-Lücke suchen (4,06 ms nach Präambel bzw. 6,19 ms zwischen Frames).
+    if (gp >= -3000 || gp <= -7000)
+      continue;
+
+    size_t last_idx = g;
+    std::vector<uint8_t> hb;  // Halb-Bits nach der Lücke
+    for (size_t i = g + 1; i < g_rx_stream.size(); i++) {
+      int32_t p = g_rx_stream[i];
+      uint8_t level = (p > 0) ? 1 : 0;
+      int32_t ap = (p < 0) ? -p : p;
+      int count;
+      if (ap >= 150 && ap <= 590)
+        count = 1;
+      else if (ap > 590 && ap <= 1200)
+        count = 2;  // zwei zusammengefasste gleich-lange Halb-Bits
+      else
+        break;  // Puls passt nicht (nächste Lücke / Pause)
+      for (int c = 0; c < count; c++)
+        hb.push_back(level);
+      last_idx = i;
+      if (hb.size() >= 130)
+        break;
+    }
+
+    if (hb.size() < 129) {
+      // Unvollständig: wenn danach noch Daten kommen, bis hinter die Lücke
+      // verwerfen und weiter scannen; sonst auf Nachschub warten.
+      if (last_idx + 1 < g_rx_stream.size()) {
+        g_rx_stream.erase(g_rx_stream.begin(), g_rx_stream.begin() + g + 1);
+        g = static_cast<size_t>(-1);
+      }
+      continue;
+    }
+    if (hb.size() == 129)
+      hb.push_back(0);  // letztes (verschmolzenes) LOW-Halb-Bit ergänzen
+
+    // Start-Marker: der Sender beginnt mit HIGH, LOW -> [1,0]
+    if (hb[0] != 1 || hb[1] != 0)
+      continue;
+
+    uint8_t rb[8] = {0};
+    bool manchester_error = false;
+    for (int bit = 0; bit < 64; bit++) {
+      uint8_t s1 = hb[2 + bit * 2];
+      uint8_t s2 = hb[2 + bit * 2 + 1];
+      uint8_t v;
+      // Wistar-Polarität (wie build_timings_): [1,0] = 1-Bit, [0,1] = 0-Bit.
+      if (s1 == 1 && s2 == 0)
+        v = 1;
+      else if (s1 == 0 && s2 == 1)
+        v = 0;
+      else {
+        manchester_error = true;
+        break;
+      }
+      rb[bit / 8] |= static_cast<uint8_t>(v << (7 - (bit % 8)));
+    }
+    if (manchester_error)
+      continue;
+
+    // Dekodieren (echtes Fernbedienungs-Format, 6-Byte-Klartext + CRC-8):
+    //   rb = [k, 0x01^k, cmd^k, chan^k, serHi^k, serLo^k, rolling, k]
+    //   k  = crc8({0x01, cmd, chan, serHi, serLo, rolling})   (Poly 0x07, ohne Endmaske)
+    uint8_t k = rb[0];
+    uint8_t header = static_cast<uint8_t>(rb[1] ^ k);
+    uint8_t cmd_raw = static_cast<uint8_t>(rb[2] ^ k);
+    uint8_t channel = static_cast<uint8_t>(rb[3] ^ k);
+    uint8_t serial_hi = static_cast<uint8_t>(rb[4] ^ k);
+    uint8_t serial_lo = static_cast<uint8_t>(rb[5] ^ k);
+    uint8_t rolling = rb[6];
+    uint8_t payload[6] = {header, cmd_raw, channel, serial_hi, serial_lo, rolling};
+    uint8_t calc = crc8(payload, 6);
+
+    uint8_t command = static_cast<uint8_t>(cmd_raw & 0xFE);  // Low-Bit = Umschalt-Bit
+    uint16_t serial = static_cast<uint16_t>((serial_hi << 8) | serial_lo);
+    uint8_t c = static_cast<uint8_t>(rolling ^ serial_lo);   // Rolling-Code-Wert (nur Info)
+    uint32_t rx_addr = (static_cast<uint32_t>(channel) << 16) |
+                       (static_cast<uint32_t>(serial_hi) << 8) | serial_lo;
+
+    bool crc_ok = (calc == k) && (rb[7] == k) && (header == 0x01);
+    bool cmd_ok = (command == CMD_HAUT || command == CMD_STOP ||
+                   command == CMD_BAS || command == CMD_APPAIRAGE);
+
+    // Diagnose: rohe 8 Bytes + Deutung loggen.
+    ESP_LOGD(RX_TAG, "Frame %02X %02X %02X %02X %02X %02X %02X %02X | k=%02X calc=%02X CRC=%s cmd=0x%02X chan=0x%02X serial=0x%04X rxaddr=0x%06X c=%u",
+             rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7],
+             k, calc, crc_ok ? "OK" : "BAD", command, channel, serial,
+             static_cast<unsigned>(rx_addr), c);
+
+    if (crc_ok && cmd_ok) {
+      if (millis() >= g_suppress_rx_until) {
+        WistarCover *cov = find_cover_by_remote_address_(rx_addr);
+        if (cov != nullptr) {
+          ESP_LOGI(RX_TAG, "FB-Befehl %s von 0x%06X -> Cover spiegeln",
+                   cmd_name_(command), static_cast<unsigned>(rx_addr));
+          cov->apply_remote_command(command);
+        } else {
+          ESP_LOGW(RX_TAG, "Unbekannte FB -> rxaddr: 0x%06X | Taste: %s",
+                   static_cast<unsigned>(rx_addr), cmd_name_(command));
+          ESP_LOGW(RX_TAG, ">>> Beim passenden cover 'remote_address: 0x%06X' eintragen.",
+                   static_cast<unsigned>(rx_addr));
+        }
+      }
+      // Verarbeitete Pulse bis hinter dieses Frame verwerfen.
+      size_t cut = (last_idx + 1 < g_rx_stream.size()) ? (last_idx + 1) : g_rx_stream.size();
+      g_rx_stream.erase(g_rx_stream.begin(), g_rx_stream.begin() + cut);
+      g = static_cast<size_t>(-1);
+      continue;
+    }
+  }
 }
 
 void WistarCover::dump_config() {
