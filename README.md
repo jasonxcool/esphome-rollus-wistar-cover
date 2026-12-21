@@ -1,12 +1,13 @@
 # ESPHome Wistar Cover
 
-Control **Wistar** 433 MHz roller shutters natively from **Home Assistant via ESPHome** — using an ESP32 + a CC1101 transceiver. No MQTT broker, no Arduino library: the ESP acts as an additional Wistar remote, so your original handheld keeps working.
+Control **Wistar** 433 MHz roller shutters natively from **Home Assistant via ESPHome** — using an ESP32 + a CC1101 transceiver. No MQTT broker, no Arduino library: the ESP acts as an additional Wistar remote, so your original handheld keeps working — and the ESP **listens to that handheld too**, so pressing the physical remote updates the state in Home Assistant in real time.
 
 > Based on the protocol reverse-engineered by **bricodx** in
 > [wistar-volet-mqtt](https://github.com/bricodx/wistar-volet-mqtt) (MIT).
 > This project ports that work into a native **ESPHome external component**
-> (built-in `cc1101` + `remote_transmitter`, ESP-IDF framework), adding a
-> `cover` entity with optional time-based position.
+> (built-in `cc1101` + `remote_transmitter` + `remote_receiver`, ESP-IDF
+> framework), adding a `cover` entity with optional time-based position and
+> **bidirectional sync** with the physical remote — all on a **single GDO0 pin**.
 
 *Independent project, not affiliated with Wistar.*
 
@@ -31,10 +32,14 @@ feedback welcome.
 
 - ✅ Open / Stop / Close from Home Assistant (native ESPHome API, no MQTT)
 - ✅ Pairs as an **extra** remote (your original remote still works)
+- ✅ **Listens to the physical remote** — pressing it updates the HA state /
+  position live (set `remote_address`), **on the same single GDO0 pin**
 - ✅ Optional **position estimate** (0–100 %) from measured travel times
 - ✅ One ESP can drive many shutters (one `cover:` block each)
-- ❌ **Transmit only** — the motor reports no real position; position is an
-  estimate and may drift. Fully opening/closing re-syncs it.
+- ✅ Built-in **sniffer**: press an unknown remote and the log prints the exact
+  `remote_address` line to copy
+- ⚠️ The motor itself reports no position; the 0–100 % value is a **time-based
+  estimate** (`assumed_state`) and may drift — fully opening/closing re-syncs it.
 
 ## Hardware
 
@@ -47,7 +52,10 @@ feedback welcome.
 ### Wiring: ESP32 ↔ CC1101
 
 The CC1101 connects to the ESP over **SPI** (4 wires) plus **GDO0** for the
-transmit data, plus power. **3.3 V only — never 5 V.** No level shifter needed.
+RF data, plus power. **3.3 V only — never 5 V.** No level shifter needed.
+**GDO0 carries both transmit and receive** — `cc1101.begin_tx` / `begin_rx`
+flip the pin direction, so receiving the physical remote needs **no extra wire**
+(GDO2 stays unconnected).
 
 Example for an **ESP32-C3 Super Mini** (change the GPIOs in the YAML for other
 boards; the names must match, the exact GPIO numbers are up to you):
@@ -60,7 +68,7 @@ boards; the names must match, the exact GPIO numbers are up to you):
 | MISO (SO) | SPI data in | 5 |
 | MOSI (SI) | SPI data out | 6 |
 | CSN  | SPI chip select | 7 |
-| GDO0 | TX data (OOK) | 3 |
+| GDO0 | TX **and** RX data (OOK) | 3 |
 | GDO2 | — | not connected |
 
 On the common 8-pin CC1101 modules the header order is usually
@@ -116,7 +124,20 @@ remote_transmitter:
   on_transmit:
     then: [cc1101.begin_tx]
   on_complete:
-    then: [cc1101.set_idle]
+    then: [cc1101.begin_rx]   # return to receive after sending
+
+# Receiver: hears the physical remote on the SAME GDO0 pin (no extra wire)
+remote_receiver:
+  id: rf_rx
+  pin:
+    number: 3
+    allow_other_uses: true
+  filter: 100us
+  idle: 4ms
+  tolerance: 25%
+  on_raw:
+    then:
+      - lambda: "esphome::wistar::wistar_feed_rx(x);"
 
 wistar:
 
@@ -125,8 +146,9 @@ cover:
     id: rollo1
     name: "Shutter 1"
     transmitter_id: rf_tx
-    address: 0xA42CFF        # invent: 4 hex digits + FF
-    open_duration: 25s       # optional, enables position
+    address: 0xA42CFF          # the ESP's OWN transmit identity (ends in FF)
+    remote_address: 0x2E9A00   # optional: your physical remote (from the log)
+    open_duration: 25s         # optional, enables position
     close_duration: 25s
 
 button:
@@ -135,6 +157,9 @@ button:
     on_press:
       - wistar.pair: rollo1
 ```
+
+Also put `cc1101.begin_rx` in `esphome: → on_boot:` (priority `-100`) so the
+radio starts listening after boot — see `example.yaml`.
 
 ## Pairing
 
@@ -145,18 +170,49 @@ The ESP joins as an additional remote (copy method), your original keeps working
 3. Within 10 s: press the **"… pair"** button in Home Assistant → the shutter
    jogs again = paired.
 
+## Receiving the physical remote (state sync)
+
+The ESP also **listens** on GDO0. When you press your physical handheld, the ESP
+decodes the telegram, checks its CRC-8, and — if the remote's identity matches a
+`remote_address` you configured — mirrors the move into Home Assistant (open /
+stop / close + position), **without transmitting anything itself**.
+
+Note that your physical remote has its **own** identity, different from the
+`address` the ESP transmits under — the motor simply knows both as separate
+remotes. So no counter conflict: the two run independently.
+
+**Finding your remote's `remote_address`:**
+
+1. Flash with the `remote_receiver` wired up (see above) and open the ESPHome log.
+2. Press any button on the physical remote. The built-in sniffer prints:
+   ```
+   [wistar.rx] Frame .. .. .. | CRC=OK cmd=0x80 ... rxaddr=0x2E9A00
+   [wistar.rx] Unknown remote -> rxaddr: 0x2E9A00 | key: UP
+   [wistar.rx] >>> add 'remote_address: 0x2E9A00' to the matching cover.
+   ```
+3. Copy that `rxaddr` value into the shutter's `remote_address:` and re-flash.
+
+Now pressing the handheld updates Home Assistant live. Each shutter can listen
+for its own remote; the 4-channel remotes send a different identity per channel.
+
 ## Config options (`cover:` platform `wistar`)
 
 | Option | Required | Description |
 |--------|----------|-------------|
-| `address` | yes | 24-bit, must end in `0xFF` (e.g. `0xA42CFF`). Unique per shutter, different from your real remote. |
+| `address` | yes | 24-bit, must end in `0xFF` (e.g. `0xA42CFF`). The ESP's **own** transmit identity. Unique per shutter, different from your real remote. |
 | `transmitter_id` | yes | your `remote_transmitter` id |
+| `remote_address` | optional | 24-bit identity of your **physical** remote to listen for (from the log, e.g. `0x2E9A00`). Enables live state sync. Any value — no `0xFF` requirement. |
 | `open_duration` / `close_duration` | optional | both or neither; enables the 0–100 % position estimate |
 | `initial_counter` | optional | default `0x80` |
 
 ## Notes
 
 - `address` must end in `FF`. Other values pair but most commands get ignored.
+  `remote_address` (receive only) has no such restriction — use the exact value
+  from the log.
+- Receive runs on the same GDO0 pin as transmit (`allow_other_uses: true` on the
+  `cc1101` `gdo0_pin`, the `remote_transmitter` pin and the `remote_receiver`
+  pin). `begin_tx` / `begin_rx` flip the direction; `on_boot` starts in RX.
 - Position is time-based and `assumed_state`. Fully open/close to re-sync.
 - Frequency: `433.92MHz`. If a motor is stubborn, try `433.922MHz`.
 - The rolling-code counter is stored in flash (survives reboot/OTA).
