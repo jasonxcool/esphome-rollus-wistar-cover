@@ -1,6 +1,8 @@
 #### Example ESPHome config for Wistar roller shutters
 #### ESP32-C3 Super Mini + CC1101. The "components/" folder must sit next to
 #### this YAML. Fill your own secrets in secrets.yaml.
+#### Bidirectional: the ESP transmits AND listens to the physical remote on a
+#### single GDO0 pin (begin_tx/begin_rx switch the pin direction).
 
 substitutions:
   devicename: "wistar-shutter"
@@ -9,6 +11,12 @@ substitutions:
 esphome:
   name: ${devicename}
   friendly_name: ${upper_devicename}
+  on_boot:
+    # Go into receive mode after boot so the physical remote is heard and the
+    # Home Assistant state stays in sync.
+    - priority: -100
+      then:
+        - cc1101.begin_rx
 
 esp32:
   board: esp32-c3-devkitm-1
@@ -37,70 +45,75 @@ captive_portal:
 
 api:
   encryption:
-    key: !secret api_key    # generate one in the ESPHome dashboard
+    key: !secret api_key
 
 ota:
   - platform: esphome
     password: !secret ota_password
 
-# --- Radio: ESPHome built-in CC1101 + remote_transmitter --------------------
+web_server:
+  port: 80
+
+# Top-level component (required for the "wistar" cover platform)
+wistar:
+
+# --- Radio: ESPHome's built-in CC1101 component -----------------------------
 spi:
-  clk_pin: 4       # SCK
-  mosi_pin: 6      # MOSI
-  miso_pin: 5      # MISO
+  clk_pin: 4      # SCK
+  mosi_pin: 6     # MOSI
+  miso_pin: 5     # MISO
 
 cc1101:
-  cs_pin: 7        # CSN
+  cs_pin: 7       # CSN
   gdo0_pin:
-    number: 3      # GDO0 (shared with the transmitter)
+    number: 3     # GDO0 (shared by transmitter AND receiver, single-pin)
     allow_other_uses: true
   frequency: 433.92MHz
   modulation_type: ASK/OOK
   output_power: 10
 
+# Transmitter over GDO0. begin_tx = pin to output, begin_rx = back to input.
 remote_transmitter:
   id: rf_tx
   pin:
-    number: 3      # must match GDO0
+    number: 3     # must match GDO0
     allow_other_uses: true
   carrier_duty_percent: 100%
   on_transmit:
-    then:
-      - cc1101.begin_tx
+    then: [cc1101.begin_tx]
   on_complete:
-    then:
-      - cc1101.set_idle
+    then: [cc1101.begin_rx]   # return to receive after sending
 
-# Top-level component (required by the cover platform)
-wistar:
+# Receiver: hears the physical remote on the SAME GDO0 pin (no extra wire).
+remote_receiver:
+  id: rf_rx
+  pin:
+    number: 3     # same pin as transmitter + cc1101 gdo0
+    allow_other_uses: true
+  filter: 100us
+  idle: 4ms
+  tolerance: 25%
+  on_raw:
+    then:
+      - lambda: "esphome::wistar::wistar_feed_rx(x);"
 
 # --- Shutters ---------------------------------------------------------------
-# One block per shutter. address = 4 random hex digits + FF, unique per shutter.
+# One block per shutter.
+#   address        = the ESP's OWN transmit identity (24-bit, ends in 0xFF)
+#   remote_address = your PHYSICAL remote, to mirror its presses in HA.
+#                    Read it from the log line: wistar.rx ... rxaddr=0x......
 cover:
   - platform: wistar
-    id: shutter1
+    id: rollo1
     name: "Shutter 1"
     transmitter_id: rf_tx
-    address: 0xA42CFF
-    # Optional: measured travel times enable the 0-100% position estimate.
-    # Set both or neither.
-    open_duration: 25s
+    address: 0xA42CFF          # invent: 4 hex digits + FF
+    remote_address: 0x2E9A00   # optional: your real remote (from the log)
+    open_duration: 25s         # optional, enables position
     close_duration: 25s
 
-# --- One pair button per shutter --------------------------------------------
 button:
   - platform: template
     name: "Shutter 1 pair"
     on_press:
-      - wistar.pair: shutter1
-
-  - platform: restart
-    name: "Restart"
-
-sensor:
-  - platform: wifi_signal
-    name: "RSSI"
-    entity_category: "diagnostic"
-  - platform: uptime
-    name: "Uptime"
-    entity_category: "diagnostic"
+      - wistar.pair: rollo1
