@@ -4,6 +4,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace esphome {
 namespace wistar {
@@ -19,6 +20,10 @@ uint8_t crc8(const uint8_t *data, size_t n);
 
 // Baut die 8 Telegramm-Bytes o[8] für (Kommando, 24-bit-Adresse, Zähler).
 void build_frame(uint8_t command, uint32_t address, uint8_t counter, uint8_t o[8]);
+
+// Empfänger-Einsprung für remote_receiver (Definition in wistar_cover.cpp).
+// Hier deklariert, weil wistar.h in der generierten main.cpp sichtbar ist.
+void wistar_feed_rx(const std::vector<int32_t> &pulses);
 
 }  // namespace wistar
 }  // namespace esphome
