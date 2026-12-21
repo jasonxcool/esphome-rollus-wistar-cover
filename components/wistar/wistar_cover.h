@@ -1,4 +1,6 @@
 #pragma once
+#include <vector>
+#include <cstdint>
 #include "esphome/core/component.h"
 #include "esphome/core/automation.h"
 #include "esphome/core/preferences.h"
@@ -21,6 +23,17 @@ class WistarCover : public cover::Cover, public Component {
   void set_open_duration(uint32_t ms) { this->open_duration_ = ms; }
   void set_close_duration(uint32_t ms) { this->close_duration_ = ms; }
 
+  uint32_t get_address() const { return this->address_; }
+
+  void set_remote_address(uint32_t a) { this->remote_address_ = a; }
+  uint32_t get_remote_address() const { return this->remote_address_; }
+
+  // Wird vom Empfänger-Decoder aufgerufen, wenn ein Telegramm der physischen
+  // Fernbedienung (remote_address) empfangen wurde: spiegelt die Fahrt in
+  // Home Assistant, ohne selbst zu senden. Kein Zähler-Sync, weil der ESP unter
+  // einer eigenen Identität (address) sendet.
+  void apply_remote_command(uint8_t command);
+
   void setup() override;
   void loop() override;
   void dump_config() override;
@@ -37,11 +50,14 @@ class WistarCover : public cover::Cover, public Component {
 
   bool has_durations_() const { return this->open_duration_ > 0 && this->close_duration_ > 0; }
   void start_direction_(cover::CoverOperation dir);
+  // Wie start_direction_, aber OHNE Funk zu senden (für empfangene FB-Befehle).
+  void passive_start_(cover::CoverOperation dir, float target);
   void recompute_position_();
   void save_position_();
 
   remote_transmitter::RemoteTransmitterComponent *transmitter_{nullptr};
   uint32_t address_{0};
+  uint32_t remote_address_{0};  // physische FB zum Mithören (0 = keine)
   uint8_t initial_counter_{0x80};
   uint8_t counter_{0x80};
   ESPPreferenceObject pref_;       // Zähler (Rolling Code)
@@ -54,6 +70,17 @@ class WistarCover : public cover::Cover, public Component {
   uint32_t last_recompute_time_{0};
   uint32_t last_publish_time_{0};
 };
+
+// --- Empfänger (RX) ---------------------------------------------------------
+// Registriert ein Cover beim globalen Decoder (ruft jedes Cover in setup() auf).
+void wistar_register_cover(WistarCover *cover);
+// Markiert, dass gerade gesendet wird – unterdrückt kurz das Mithören der
+// eigenen Aussendung.
+void wistar_note_tx();
+// Verarbeitet rohe Pulse von remote_receiver (on_raw). Erkennt Sync-Lücke,
+// dekodiert 64 Manchester-Bits, prüft CRC-8 und steuert bei Treffer das
+// passende Cover an. Wird aus der YAML via Lambda aufgerufen.
+void wistar_feed_rx(const std::vector<int32_t> &pulses);
 
 template<typename... Ts> class WistarPairAction : public Action<Ts...> {
  public:
