@@ -3,13 +3,17 @@
 **Wistar**-Rollläden (433 MHz) nativ aus **Home Assistant über ESPHome** steuern —
 mit einem ESP32 + CC1101-Funkmodul. Kein MQTT-Broker, keine Arduino-Bibliothek:
 Der ESP meldet sich als zusätzliche Wistar-Fernbedienung an, deine Original-
-Fernbedienung funktioniert weiter.
+Fernbedienung funktioniert weiter — und der ESP **hört diese Fernbedienung auch
+mit**, sodass ein Druck auf die physische FB den Zustand in Home Assistant in
+Echtzeit aktualisiert.
 
 > Basiert auf dem von **bricodx** entschlüsselten Protokoll in
 > [wistar-volet-mqtt](https://github.com/bricodx/wistar-volet-mqtt) (MIT).
 > Dieses Projekt portiert das als native **ESPHome External Component**
-> (eingebautes `cc1101` + `remote_transmitter`, ESP-IDF-Framework) und ergänzt
-> eine `cover`-Entität mit optionaler zeitbasierter Positionsanzeige.
+> (eingebautes `cc1101` + `remote_transmitter` + `remote_receiver`,
+> ESP-IDF-Framework) und ergänzt eine `cover`-Entität mit optionaler
+> zeitbasierter Positionsanzeige und **bidirektionaler Synchronisierung** mit der
+> physischen Fernbedienung — alles auf **einem einzigen GDO0-Pin**.
 
 *Unabhängiges Projekt, nicht mit Wistar verbunden.*
 
@@ -34,10 +38,16 @@ wahrscheinlich auch; Rückmeldungen willkommen.
 
 - ✅ Auf / Stopp / Zu aus Home Assistant (native ESPHome-API, kein MQTT)
 - ✅ Anmeldung als **zusätzlicher** Sender (Original-Fernbedienung bleibt gültig)
+- ✅ **Hört die physische Fernbedienung mit** — ein Druck darauf aktualisiert
+  Zustand/Position in HA live (`remote_address` setzen), **auf demselben einen
+  GDO0-Pin**
 - ✅ Optionale **Positionsanzeige** (0–100 %) aus gemessenen Laufzeiten
 - ✅ Ein ESP steuert viele Rollläden (je ein `cover:`-Block)
-- ❌ **Nur Senden** — der Motor meldet keine echte Position; die Anzeige ist eine
-  Schätzung und kann driften. Einmal ganz auf/zu fahren synchronisiert sie.
+- ✅ Eingebauter **Sniffer**: eine unbekannte FB drücken → das Log zeigt die
+  fertige `remote_address`-Zeile zum Kopieren
+- ⚠️ Der Motor selbst meldet keine Position; der 0–100 %-Wert ist eine
+  **zeitbasierte Schätzung** (`assumed_state`) und kann driften — einmal ganz
+  auf/zu fahren synchronisiert sie.
 
 ## Hardware
 
@@ -49,9 +59,11 @@ wahrscheinlich auch; Rückmeldungen willkommen.
 
 ### Verkabelung: ESP32 ↔ CC1101
 
-Das CC1101 wird über **SPI** (4 Leitungen) plus **GDO0** für die Sendedaten und
+Das CC1101 wird über **SPI** (4 Leitungen) plus **GDO0** für die Funkdaten und
 die Stromversorgung angeschlossen. **Nur 3,3 V — niemals 5 V.** Kein
-Pegelwandler nötig.
+Pegelwandler nötig. **GDO0 trägt Senden und Empfangen zugleich** —
+`cc1101.begin_tx` / `begin_rx` schalten die Pin-Richtung um, sodass das Mithören
+der Fernbedienung **keinen zusätzlichen Draht** braucht (GDO2 bleibt frei).
 
 Beispiel für einen **ESP32-C3 Super Mini** (für andere Boards die GPIOs in der
 YAML anpassen; die Namen müssen passen, die GPIO-Nummern sind frei wählbar):
@@ -64,7 +76,7 @@ YAML anpassen; die Namen müssen passen, die GPIO-Nummern sind frei wählbar):
 | MISO (SO) | SPI Dateneingang | 5 |
 | MOSI (SI) | SPI Datenausgang | 6 |
 | CSN  | SPI Chip-Select | 7 |
-| GDO0 | Sendedaten (OOK) | 3 |
+| GDO0 | Sende- **und** Empfangsdaten (OOK) | 3 |
 | GDO2 | — | nicht verbunden |
 
 Bei den verbreiteten 8-Pin-CC1101-Modulen ist die Reihenfolge meist
@@ -96,18 +108,48 @@ bleibt gültig:
 3. Innerhalb von 10 s: in Home Assistant den **„… anlernen"**-Knopf drücken →
    der Rollladen wackelt erneut = angelernt.
 
+## Fernbedienung mithören (Zustands-Sync)
+
+Der ESP **hört** auch auf GDO0 mit. Drückst du deine physische Fernbedienung,
+dekodiert der ESP das Telegramm, prüft die CRC-8 und — wenn die Identität der FB
+zu einer konfigurierten `remote_address` passt — spiegelt er die Fahrt nach Home
+Assistant (auf / stopp / zu + Position), **ohne selbst zu senden**.
+
+Wichtig: Deine physische FB hat eine **eigene** Identität, verschieden von der
+`address`, unter der der ESP sendet — der Motor kennt beide einfach als getrennte
+Fernbedienungen. Dadurch kein Zähler-Konflikt: beide laufen unabhängig.
+
+**So findest du deine `remote_address`:**
+
+1. Mit verdrahtetem `remote_receiver` flashen (siehe oben) und das ESPHome-Log öffnen.
+2. Eine Taste der physischen FB drücken. Der Sniffer gibt aus:
+   ```
+   [wistar.rx] Frame .. .. .. | CRC=OK cmd=0x80 ... rxaddr=0x2E9A00
+   [wistar.rx] Unbekannte FB -> rxaddr: 0x2E9A00 | Taste: AUF
+   [wistar.rx] >>> Beim passenden cover 'remote_address: 0x2E9A00' eintragen.
+   ```
+3. Diesen `rxaddr`-Wert als `remote_address:` beim Rollladen eintragen und neu flashen.
+
+Jetzt aktualisiert ein Druck auf die FB Home Assistant live. Jeder Rollladen kann
+seine eigene FB mithören; die 4-Kanal-Fernbedienungen senden je Kanal eine andere Identität.
+
 ## Konfig-Optionen (`cover:`-Platform `wistar`)
 
 | Option | Pflicht | Beschreibung |
 |--------|---------|--------------|
-| `address` | ja | 24-Bit, muss auf `0xFF` enden (z. B. `0xA42CFF`). Je Rollladen eindeutig, anders als deine echte Fernbedienung. |
+| `address` | ja | 24-Bit, muss auf `0xFF` enden (z. B. `0xA42CFF`). Die **eigene** Sende-Identität des ESP. Je Rollladen eindeutig, anders als deine echte Fernbedienung. |
 | `transmitter_id` | ja | die ID deines `remote_transmitter` |
+| `remote_address` | optional | 24-Bit-Identität deiner **physischen** FB zum Mithören (aus dem Log, z. B. `0x2E9A00`). Aktiviert den Live-Zustands-Sync. Beliebiger Wert — keine `0xFF`-Pflicht. |
 | `open_duration` / `close_duration` | optional | beide oder keine; aktiviert die 0–100 %-Positionsschätzung |
 | `initial_counter` | optional | Standard `0x80` |
 
 ## Hinweise
 
 - `address` muss auf `FF` enden, sonst lernt der Motor an, ignoriert aber die meisten Befehle.
+  `remote_address` (nur Empfang) hat diese Einschränkung nicht — nimm den exakten Wert aus dem Log.
+- Empfang läuft auf demselben GDO0-Pin wie Senden (`allow_other_uses: true` bei
+  `cc1101` `gdo0_pin`, beim `remote_transmitter`-Pin und beim `remote_receiver`-Pin).
+  `begin_tx` / `begin_rx` schalten die Richtung; `on_boot` startet im Empfang.
 - Position ist zeitbasiert und `assumed_state`. Zum Synchronisieren einmal ganz auf/zu.
 - Frequenz `433.92MHz`. Falls ein Motor zickt, `433.922MHz` probieren.
 - Der Rolling-Code-Zähler liegt im Flash (übersteht Neustart/OTA).
