@@ -11,4 +11,8 @@ CONFIG_SCHEMA = cv.Schema({})
 
 
 async def to_code(config):
-    pass
+    # Bindet wistar_cover.h in die generierte main.cpp ein, damit der
+    # remote_receiver-Lambda die Empfaengerfunktion wistar_feed_rx() sieht.
+    cg.add_global(
+        cg.RawStatement('#include "esphome/components/wistar/wistar_cover.h"')
+    )
