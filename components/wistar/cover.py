@@ -15,6 +15,7 @@ CONF_TRANSMITTER_ID = "transmitter_id"
 CONF_INITIAL_COUNTER = "initial_counter"
 CONF_OPEN_DURATION = "open_duration"
 CONF_CLOSE_DURATION = "close_duration"
+CONF_REMOTE_ADDRESS = "remote_address"
 
 
 def _validate_address(value):
@@ -46,6 +47,10 @@ CONFIG_SCHEMA = cv.All(
                 remote_transmitter.RemoteTransmitterComponent
             ),
             cv.Required(CONF_ADDRESS): _validate_address,
+            # Identität der PHYSISCHEN Fernbedienung zum Mithören (Empfang).
+            # Wert aus dem Log (wistar.rx ... rxaddr=0x......) uebernehmen.
+            # Beliebiger 24-bit-Wert, KEINE 0xFF-Endung noetig.
+            cv.Optional(CONF_REMOTE_ADDRESS): cv.hex_uint32_t,
             cv.Optional(CONF_INITIAL_COUNTER, default=0x80): cv.hex_uint8_t,
             cv.Optional(CONF_OPEN_DURATION): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_CLOSE_DURATION): cv.positive_time_period_milliseconds,
@@ -62,6 +67,8 @@ async def to_code(config):
     tx = await cg.get_variable(config[CONF_TRANSMITTER_ID])
     cg.add(var.set_transmitter(tx))
     cg.add(var.set_address(config[CONF_ADDRESS]))
+    if CONF_REMOTE_ADDRESS in config:
+        cg.add(var.set_remote_address(config[CONF_REMOTE_ADDRESS]))
     cg.add(var.set_initial_counter(config[CONF_INITIAL_COUNTER]))
     if CONF_OPEN_DURATION in config:
         cg.add(var.set_open_duration(config[CONF_OPEN_DURATION].total_milliseconds))
