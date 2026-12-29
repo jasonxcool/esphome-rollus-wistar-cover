@@ -48,6 +48,8 @@ wahrscheinlich auch; Rückmeldungen willkommen.
 - ✅ Meldet **Tastendrücke der Fernbedienung als Ereignisse**, kurz und lang, für
   Automationen
 - ✅ **Misst die Laufzeiten** selbst ein (`wistar.calibrate`)
+- ✅ **Lernt Fernbedienungen per Knopf an**, ohne Adressen abzuschreiben
+  (`wistar.learn_remote`)
 - ✅ Optionale **Positionsanzeige** (0–100 %) aus gemessenen Laufzeiten
 - ✅ Ein ESP steuert viele Rollläden (je ein `cover:`-Block)
 - ✅ Eingebauter **Sniffer**: eine unbekannte FB drücken → das Log zeigt die
@@ -97,13 +99,38 @@ Ohne Antenne ist die Reichweite viel zu gering zum Anlernen und Steuern.
 
 ## Installation
 
-1. Den Ordner `components/` neben deine ESPHome-YAML legen, sodass
-   `<config>/esphome/components/wistar/…` existiert.
-2. Konfiguration wie in `example.yaml`. Framework muss **`esp-idf`** sein.
+1. Konfiguration wie in `example.yaml`. Framework muss **`esp-idf`** sein.
+2. ESPHome lädt die Komponente selbst von GitHub, du musst nichts kopieren
+   ([Updates](#updates)).
 3. Kompilieren & flashen.
 4. Gerät in Home Assistant hinzufügen (Einstellungen → Geräte & Dienste → ESPHome).
 
 (Beispielkonfiguration siehe `example.yaml` bzw. die englische README.)
+
+### Updates
+
+```yaml
+external_components:
+  - source: github://jasonxcool/esphome-rollus-wistar-cover@main
+    components: [wistar]
+    refresh: 1h
+```
+
+Damit holt sich ESPHome die Komponente selbst. Für ein Update installierst du das
+Gerät in ESPHome einfach neu. `refresh: 1h` heißt, dass höchstens einmal pro
+Stunde nach einer neuen Version gesehen wird. Ohne Installation ändert sich am
+Gerät nichts.
+
+Willst du bei einer Version bleiben, ersetze `main` durch eine Commit-ID. Für
+lokale Dateien legst du den Ordner `components/` neben deine YAML und schreibst:
+
+```yaml
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [wistar]
+```
 
 ### Platzhalter bei den Adressen ersetzen
 
@@ -114,7 +141,7 @@ ersetzt:
 | Platzhalter | Ersetzen durch |
 |-------------|----------------|
 | `0xXXXXFF` (`address`) | Denk dir für `XXXX` 4 Hex-Ziffern aus und lass das `FF` stehen. Nimm für jeden Rollladen einen anderen Wert und ändere ihn nach dem Anlernen nicht mehr, sonst musst du neu anlernen. |
-| `0xYYYYYY`, `0xZZZZZZ` (`remote_address`) | Die 6 Ziffern deiner eigenen Fernbedienung. Lass die Option beim ersten Flashen weg, drück eine Taste der Fernbedienung und übernimm den Wert hinter `rxaddr` aus dem Log ([Details](#fernbedienung-mithören-zustands-sync)). |
+| `0xYYYYYY`, `0xZZZZZZ` (`remote_address`) | Die 6 Ziffern deiner eigenen Fernbedienung. Lass die Option beim ersten Flashen weg, drück eine Taste der Fernbedienung und übernimm den Wert hinter `rxaddr` aus dem Log ([Details](#fernbedienung-mithören-zustands-sync)). Oder lass sie ganz weg und [lerne die Fernbedienung per Knopf an](#fernbedienungen-per-knopf-anlernen). |
 
 ## Anlernen
 
@@ -158,6 +185,44 @@ jede davon gespiegelt:
     remote_address: [0xYYYYYY, 0xZZZZZZ]
 ```
 
+### Fernbedienungen per Knopf anlernen
+
+Statt die Adresse aus dem Log abzuschreiben, kann der ESP sie selbst lernen:
+
+```yaml
+cover:
+  - platform: wistar
+    # ...
+    remote_status:
+      name: "Rollo 1 Fernbedienungen"
+
+button:
+  - platform: template
+    name: "Rollo 1 Fernbedienung anlernen"
+    on_press:
+      - wistar.learn_remote: rollo1
+  - platform: template
+    name: "Rollo 1 Fernbedienungen löschen"
+    on_press:
+      - wistar.forget_remotes: rollo1
+```
+
+1. In Home Assistant „Fernbedienung anlernen“ drücken.
+2. Innerhalb von 30 Sekunden eine Taste der Fernbedienung drücken (am besten
+   STOPP, dann fährt der Rollladen nicht los). Bei mehreren Kanälen vorher den
+   Kanal des Rollladens wählen.
+3. `remote_status` zeigt die gelernte Adresse.
+
+- Jeder Rollladen lernt seine eigenen Fernbedienungen, bis zu 8 zusätzlich zu
+  `remote_address`. Sie liegen im Flash.
+- Übernommen wird die erste Fernbedienung, die der ESP hört. War es die vom
+  Nachbarn, `wistar.forget_remotes` benutzen und neu anlernen. Das löscht alle
+  angelernten dieses Rollladens, die aus `remote_address` bleiben.
+- Das Anlernen betrifft nur die Anzeige in Home Assistant. Am Motor wird nichts
+  angemeldet.
+- Die [Ereignisse](#tastendrücke-der-fernbedienung-als-ereignisse) brauchen die
+  Adresse weiterhin in der YAML, du kannst sie aus `remote_status` übernehmen.
+
 ## Langes STOPP (gespeicherte Position)
 
 Hältst du STOPP auf der Fernbedienung gedrückt, fährt der Motor in eine Position,
@@ -179,6 +244,20 @@ fährt. Trägst du die Position ein, führt Home Assistant die Fahrt mit:
 - Ohne `favorite_position` zählt langes STOPP wie kurzes.
 - Läuft die Anzeige schon bei etwas längerem Tippen los, der Rollladen aber
   nicht, `favorite_hold_time` erhöhen.
+
+### Prozentwert in Home Assistant einstellen
+
+Mit `favorite_number` bekommt jeder Rollladen seinen eigenen Regler für diesen
+Wert. So kannst du ihn ohne neue Installation korrigieren:
+
+```yaml
+    favorite_position: 23%     # Startwert
+    favorite_number:
+      name: "Rollo 1 Lieblingsposition Wert"
+```
+
+Der Regler ändert nur die Anzeige in Home Assistant, nicht wohin der Motor fährt.
+Der Wert liegt im Flash und gilt, bis du `favorite_position` in der YAML änderst.
 
 ### Aus Home Assistant anfahren
 
@@ -279,6 +358,8 @@ button:
 | `favorite_position` | optional | Prozentwert, z. B. `23%`: die im Motor gespeicherte Position, die langes STOPP auf der FB anfährt. Braucht `open_duration` / `close_duration`. |
 | `favorite_hold_time` | optional | ab welcher Haltedauer STOPP als lang gilt, Standard `400ms` |
 | `calibration_status` | optional | Textsensor, der durch das [Einmessen der Laufzeiten](#laufzeiten-einmessen) führt und das Ergebnis zeigt |
+| `favorite_number` | optional | Regler für `favorite_position` in Home Assistant, für jeden Rollladen getrennt ([Details](#prozentwert-in-home-assistant-einstellen)) |
+| `remote_status` | optional | Textsensor für das [Anlernen von Fernbedienungen](#fernbedienungen-per-knopf-anlernen), listet die bekannten auf |
 | `initial_counter` | optional | Standard `0x80` |
 
 ## Hinweise
@@ -289,6 +370,7 @@ button:
   `cc1101` `gdo0_pin`, beim `remote_transmitter`-Pin und beim `remote_receiver`-Pin).
   `begin_tx` / `begin_rx` schalten die Richtung; `on_boot` startet im Empfang.
 - Position ist zeitbasiert und `assumed_state`. Zum Synchronisieren einmal ganz auf/zu.
+  „Auf“ und „Zu“ werden immer gesendet, auch wenn die Anzeige schon dort steht.
 - Frequenz `433.92MHz`. Falls ein Motor zickt, `433.922MHz` probieren.
 - Der Rolling-Code-Zähler liegt im Flash (übersteht Neustart/OTA). In Versionen vor
   dem 29.12.2026 begann er bei Adressen ab `0x800000` nach einem Neustart von vorn,

@@ -25,10 +25,9 @@ esp32:
     type: esp-idf          # required (not arduino)
 
 external_components:
-  - source:
-      type: local
-      path: components
+  - source: github://jasonxcool/esphome-rollus-wistar-cover@main
     components: [wistar]
+    refresh: 1h
 
 logger:
   level: INFO
@@ -121,6 +120,10 @@ cover:
     #                          # reached by holding STOP on the remote
     calibration_status:        # optional, guides through wistar.calibrate
       name: "Shutter 1 travel time"
+    # favorite_number:         # optional, needs favorite_position: slider in
+    #   name: "Shutter 1 favorite position"          # Home Assistant
+    remote_status:             # optional, shows the learned remotes
+      name: "Shutter 1 remotes"
 
 button:
   - platform: template
@@ -143,6 +146,22 @@ button:
     entity_category: config
     on_press:
       - wistar.calibrate: rollo1
+
+  # Learn a remote: press this, then any key on the remote within 30 seconds.
+  - platform: template
+    name: "Shutter 1 learn remote"
+    icon: "mdi:remote"
+    entity_category: config
+    on_press:
+      - wistar.learn_remote: rollo1
+
+  # Forget all learned remotes (those listed in remote_address stay).
+  - platform: template
+    name: "Shutter 1 forget remotes"
+    icon: "mdi:remote-off"
+    entity_category: config
+    on_press:
+      - wistar.forget_remotes: rollo1
 
 # --- Remote buttons as events for automations (optional) ---------------------
 # One block per key: up, stop or down. remote_address as in the cover above.

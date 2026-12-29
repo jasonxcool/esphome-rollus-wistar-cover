@@ -1,5 +1,6 @@
 #include "wistar_cover.h"
 #include "esphome/core/log.h"
+#include <cmath>
 #include <cstdio>
 
 namespace esphome {
@@ -22,6 +23,11 @@ static const uint32_t FRAME_MS = 58;
 static const uint32_t CALIBRATION_MIN_MS = 3000;
 static const uint32_t CALIBRATION_MAX_MS = 180000;
 
+// So lange wartet das Anlernen auf einen Tastendruck der Fernbedienung.
+static const uint32_t LEARN_TIMEOUT_MS = 30000;
+
+static std::vector<WistarCover *> g_wistar_covers;
+
 static void append_level(remote_base::RawTimings &t, bool on, int us) {
   int32_t v = on ? us : -us;
   if (!t.empty() && ((t.back() > 0) == on))
@@ -40,6 +46,8 @@ void WistarCover::setup() {
     this->counter_ = this->initial_counter_;
 
   this->load_durations_();
+  this->load_favorite_();
+  this->load_remotes_();
 
   // Letzte Position wiederherstellen (nur sinnvoll mit Laufzeiten)
   // Eigenes Präfix außerhalb der 24 Adressbits: Der frühere Schlüssel (0x578.....)
@@ -169,6 +177,11 @@ void WistarCover::loop() {
     this->start_favorite_tracking_();
   }
 
+  if (this->learning_ && millis() - this->learn_start_ >= LEARN_TIMEOUT_MS) {
+    this->learning_ = false;
+    this->set_remote_status_("Nichts empfangen. " + this->known_remotes_());
+  }
+
   if (this->calibration_ != CALIBRATION_OFF && millis() - this->calibration_start_ > CALIBRATION_MAX_MS) {
     this->cancel_pending_();
     this->recompute_position_();
@@ -243,13 +256,17 @@ void WistarCover::control(const cover::CoverCall &call) {
   }
 
   // Mit Laufzeiten: Richtung bestimmen und losfahren.
-  if (target == this->position) {
+  // Ganz auf und ganz zu werden immer gesendet, auch wenn die Schätzung dort
+  // schon steht: Stimmt sie nicht, fährt der Rollladen trotzdem bis zum Anschlag.
+  const bool to_open = target >= cover::COVER_OPEN;
+  const bool to_closed = target <= cover::COVER_CLOSED;
+  if (target == this->position && !to_open && !to_closed) {
     this->publish_state();
     return;
   }
   this->target_position_ = target;
-  auto dir =
-      (target > this->position) ? cover::COVER_OPERATION_OPENING : cover::COVER_OPERATION_CLOSING;
+  auto dir = (to_open || (!to_closed && target > this->position)) ? cover::COVER_OPERATION_OPENING
+                                                                 : cover::COVER_OPERATION_CLOSING;
   this->start_direction_(dir);
   ESP_LOGI(TAG, "%s -> Ziel %.0f%%  adresse=0x%06X",
            dir == cover::COVER_OPERATION_OPENING ? "AUF" : "AB", target * 100.0f,
@@ -293,6 +310,32 @@ void WistarCover::start_favorite_tracking_() {
   this->passive_start_(this->favorite_position_ > this->position ? cover::COVER_OPERATION_OPENING
                                                                  : cover::COVER_OPERATION_CLOSING,
                        this->favorite_position_);
+}
+
+void WistarCover::load_favorite_() {
+  this->yaml_favorite_position_ = this->favorite_position_;
+#ifdef USE_NUMBER
+  if (this->favorite_number_ == nullptr || this->favorite_position_ < 0.0f)
+    return;
+  this->fav_pref_ = global_preferences->make_preference<StoredFavorite>(0x5A000000u | (this->address_ & 0xFFFFFF));
+  StoredFavorite f{};
+  if (this->fav_pref_.load(&f) && f.yaml == this->yaml_favorite_position_ && f.value >= 0.0f && f.value <= 1.0f)
+    this->favorite_position_ = f.value;
+  this->favorite_number_->publish_state(roundf(this->favorite_position_ * 100.0f));
+#endif
+}
+
+void WistarCover::change_favorite_position(float p) {
+#ifdef USE_NUMBER
+  if (this->favorite_number_ == nullptr)
+    return;
+  this->favorite_position_ = clamp(p, 0.0f, 1.0f);
+  StoredFavorite f{this->yaml_favorite_position_, this->favorite_position_};
+  this->fav_pref_.save(&f);
+  this->favorite_number_->publish_state(roundf(this->favorite_position_ * 100.0f));
+  ESP_LOGI(TAG, "Lieblingsposition jetzt %.0f%%  adresse=0x%06X", this->favorite_position_ * 100.0f,
+           static_cast<unsigned>(this->address_));
+#endif
 }
 
 // --- Laufzeiten einmessen --------------------------------------------------
@@ -396,6 +439,84 @@ void WistarCover::calibrate() {
   this->calibration_start_ = now;
 }
 
+// --- Fernbedienungen anlernen ----------------------------------------------
+
+static std::string address_text_(uint32_t address) {
+  char buf[12];
+  snprintf(buf, sizeof(buf), "0x%06X", static_cast<unsigned>(address));
+  return buf;
+}
+
+void WistarCover::set_remote_status_(const std::string &text) {
+  ESP_LOGI(TAG, "Fernbedienungen (0x%06X): %s", static_cast<unsigned>(this->address_), text.c_str());
+#ifdef USE_TEXT_SENSOR
+  // Home Assistant nimmt höchstens 255 Zeichen an.
+  if (this->remote_status_ != nullptr)
+    this->remote_status_->publish_state(text.size() <= 255 ? text : text.substr(0, 252) + "...");
+#endif
+}
+
+std::string WistarCover::known_remotes_() const {
+  std::string list;
+  auto add = [&list](uint32_t a) {
+    if (a != 0)
+      list += (list.empty() ? "" : ", ") + address_text_(a);
+  };
+  for (auto a : this->remote_addresses_)
+    add(a);
+  for (auto a : this->learned_.address)
+    add(a);
+  return list.empty() ? "Keine Fernbedienung bekannt" : "Bekannt: " + list;
+}
+
+void WistarCover::load_remotes_() {
+  this->remotes_pref_ = global_preferences->make_preference<StoredRemotes>(0x5B000000u | (this->address_ & 0xFFFFFF));
+  if (!this->remotes_pref_.load(&this->learned_))
+    this->learned_ = StoredRemotes{};
+  this->set_remote_status_(this->known_remotes_());
+}
+
+void WistarCover::learn_remote() {
+  // Immer nur ein Rollladen lernt, sonst landet die Fernbedienung bei mehreren.
+  for (auto *c : g_wistar_covers) {
+    if (c != this && c->learning_) {
+      c->learning_ = false;
+      c->set_remote_status_(c->known_remotes_());
+    }
+  }
+  this->learning_ = true;
+  this->learn_start_ = millis();
+  this->set_remote_status_("Jetzt eine Taste der Fernbedienung drücken (30 Sekunden Zeit)");
+}
+
+void WistarCover::offer_remote(uint32_t from) {
+  if (!this->learning_)
+    return;
+  this->learning_ = false;
+  if (this->has_remote_address(from)) {
+    this->set_remote_status_("Schon angelernt: " + address_text_(from));
+    return;
+  }
+  for (auto &slot : this->learned_.address) {
+    if (slot != 0)
+      continue;
+    slot = from;
+    this->remotes_pref_.save(&this->learned_);
+    global_preferences->sync();
+    this->set_remote_status_("Neu angelernt: " + address_text_(from));
+    return;
+  }
+  this->set_remote_status_("Kein Platz mehr, erst angelernte Fernbedienungen löschen");
+}
+
+void WistarCover::forget_remotes() {
+  this->learning_ = false;
+  this->learned_ = StoredRemotes{};
+  this->remotes_pref_.save(&this->learned_);
+  global_preferences->sync();
+  this->set_remote_status_("Angelernte gelöscht. " + this->known_remotes_());
+}
+
 // --- Empfang (RX): Spiegeln der physischen Fernbedienung -------------------
 
 void WistarCover::passive_start_(cover::CoverOperation dir, float target) {
@@ -477,7 +598,6 @@ void WistarCover::apply_remote_command(uint8_t command, uint32_t from) {
 // --- Globaler Empfänger-Decoder --------------------------------------------
 
 static const char *const RX_TAG = "wistar.rx";
-static std::vector<WistarCover *> g_wistar_covers;
 static std::vector<WistarRemoteListener *> g_wistar_listeners;
 static std::vector<int32_t> g_rx_stream;
 static uint32_t g_suppress_rx_until = 0;
@@ -500,13 +620,6 @@ void wistar_note_tx(uint32_t duration_ms) {
   uint32_t until = millis() + duration_ms + 600;  // Aussendung + Sicherheitsmarge
   if (until > g_suppress_rx_until)
     g_suppress_rx_until = until;
-}
-
-static WistarCover *find_cover_by_remote_address_(uint32_t addr) {
-  for (auto *c : g_wistar_covers)
-    if (c->has_remote_address(addr))
-      return c;
-  return nullptr;
 }
 
 void wistar_feed_rx(const std::vector<int32_t> &pulses) {
@@ -612,19 +725,24 @@ void wistar_feed_rx(const std::vector<int32_t> &pulses) {
 
     if (crc_ok && cmd_ok) {
       if (millis() >= g_suppress_rx_until) {
-        WistarCover *cov = find_cover_by_remote_address_(rx_addr);
-        if (cov != nullptr) {
+        for (auto *cov : g_wistar_covers)
+          cov->offer_remote(rx_addr);
+        // Ein Kanal kann mehrere Rollläden steuern, deshalb alle passenden.
+        bool known = false;
+        for (auto *cov : g_wistar_covers) {
+          if (!cov->has_remote_address(rx_addr))
+            continue;
+          known = true;
           ESP_LOGI(RX_TAG, "FB-Befehl %s von 0x%06X -> Cover spiegeln",
                    cmd_name_(command), static_cast<unsigned>(rx_addr));
           cov->apply_remote_command(command, rx_addr);
         }
-        bool known = cov != nullptr;
         for (auto *l : g_wistar_listeners)
           known |= l->on_remote_frame(command, rx_addr);
         if (!known) {
           ESP_LOGW(RX_TAG, "Unbekannte FB -> rxaddr: 0x%06X | Taste: %s",
                    static_cast<unsigned>(rx_addr), cmd_name_(command));
-          ESP_LOGW(RX_TAG, ">>> Beim passenden cover 'remote_address: 0x%06X' eintragen.",
+          ESP_LOGW(RX_TAG, ">>> Beim passenden cover 'remote_address: 0x%06X' eintragen oder per wistar.learn_remote anlernen.",
                    static_cast<unsigned>(rx_addr));
         }
       }

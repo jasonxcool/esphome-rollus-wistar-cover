@@ -1,18 +1,29 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation
-from esphome.components import cover, remote_transmitter, text_sensor
-from esphome.const import CONF_ID, CONF_ADDRESS, ENTITY_CATEGORY_DIAGNOSTIC
+from esphome.components import cover, number, remote_transmitter, text_sensor
+from esphome.const import (
+    CONF_ADDRESS,
+    CONF_ID,
+    ENTITY_CATEGORY_CONFIG,
+    ENTITY_CATEGORY_DIAGNOSTIC,
+    UNIT_PERCENT,
+)
 
 from . import wistar_ns
 
 DEPENDENCIES = ["remote_transmitter"]
-AUTO_LOAD = ["text_sensor"]
+AUTO_LOAD = ["number", "text_sensor"]
 
 WistarCover = wistar_ns.class_("WistarCover", cover.Cover, cg.Component)
+WistarFavoriteNumber = wistar_ns.class_("WistarFavoriteNumber", number.Number)
 WistarPairAction = wistar_ns.class_("WistarPairAction", automation.Action)
 WistarFavoriteAction = wistar_ns.class_("WistarFavoriteAction", automation.Action)
 WistarCalibrateAction = wistar_ns.class_("WistarCalibrateAction", automation.Action)
+WistarLearnRemoteAction = wistar_ns.class_("WistarLearnRemoteAction", automation.Action)
+WistarForgetRemotesAction = wistar_ns.class_(
+    "WistarForgetRemotesAction", automation.Action
+)
 
 CONF_TRANSMITTER_ID = "transmitter_id"
 CONF_INITIAL_COUNTER = "initial_counter"
@@ -22,6 +33,8 @@ CONF_REMOTE_ADDRESS = "remote_address"
 CONF_FAVORITE_POSITION = "favorite_position"
 CONF_FAVORITE_HOLD_TIME = "favorite_hold_time"
 CONF_CALIBRATION_STATUS = "calibration_status"
+CONF_FAVORITE_NUMBER = "favorite_number"
+CONF_REMOTE_STATUS = "remote_status"
 
 
 def _validate_address(value):
@@ -46,6 +59,8 @@ def _validate_durations(config):
         raise cv.Invalid(
             "favorite_position braucht open_duration und close_duration"
         )
+    if CONF_FAVORITE_NUMBER in config and CONF_FAVORITE_POSITION not in config:
+        raise cv.Invalid("favorite_number braucht favorite_position als Startwert")
     if CONF_CALIBRATION_STATUS in config and not has_open:
         raise cv.Invalid(
             "calibration_status braucht open_duration und close_duration"
@@ -81,6 +96,18 @@ CONFIG_SCHEMA = cv.All(
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
                 icon="mdi:timer-cog-outline",
             ),
+            # Regler in Home Assistant für favorite_position dieses Rollladens.
+            cv.Optional(CONF_FAVORITE_NUMBER): number.number_schema(
+                WistarFavoriteNumber,
+                entity_category=ENTITY_CATEGORY_CONFIG,
+                icon="mdi:star-cog-outline",
+                unit_of_measurement=UNIT_PERCENT,
+            ),
+            # Textsensor für das Anlernen von Fernbedienungen (wistar.learn_remote).
+            cv.Optional(CONF_REMOTE_STATUS): text_sensor.text_sensor_schema(
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                icon="mdi:remote",
+            ),
         }
     )
     .extend(cv.COMPONENT_SCHEMA),
@@ -111,6 +138,15 @@ async def to_code(config):
     if CONF_CALIBRATION_STATUS in config:
         sens = await text_sensor.new_text_sensor(config[CONF_CALIBRATION_STATUS])
         cg.add(var.set_calibration_status(sens))
+    if CONF_FAVORITE_NUMBER in config:
+        num = await number.new_number(
+            config[CONF_FAVORITE_NUMBER], min_value=0, max_value=100, step=1
+        )
+        cg.add(num.set_cover(var))
+        cg.add(var.set_favorite_number(num))
+    if CONF_REMOTE_STATUS in config:
+        sens = await text_sensor.new_text_sensor(config[CONF_REMOTE_STATUS])
+        cg.add(var.set_remote_status(sens))
 
 
 WISTAR_ACTION_SCHEMA = automation.maybe_simple_id(
@@ -125,6 +161,19 @@ WISTAR_ACTION_SCHEMA = automation.maybe_simple_id(
 # Laufzeiten einmessen: jeder Aufruf schaltet einen Schritt weiter.
 @automation.register_action(
     "wistar.calibrate", WistarCalibrateAction, WISTAR_ACTION_SCHEMA, synchronous=True
+)
+# Fernbedienung zum Mithören anlernen bzw. alle angelernten vergessen.
+@automation.register_action(
+    "wistar.learn_remote",
+    WistarLearnRemoteAction,
+    WISTAR_ACTION_SCHEMA,
+    synchronous=True,
+)
+@automation.register_action(
+    "wistar.forget_remotes",
+    WistarForgetRemotesAction,
+    WISTAR_ACTION_SCHEMA,
+    synchronous=True,
 )
 @automation.register_action(
     "wistar.pair", WistarPairAction, WISTAR_ACTION_SCHEMA, synchronous=True

@@ -40,6 +40,8 @@ feedback welcome.
 - ✅ **Moves to the stored position from Home Assistant** (`wistar.favorite`)
 - ✅ Reports **remote button presses as events**, short and long, for automations
 - ✅ **Measures the travel times** itself (`wistar.calibrate`)
+- ✅ **Learns remotes with a button**, without copying addresses
+  (`wistar.learn_remote`)
 - ✅ Optional **position estimate** (0–100 %) from measured travel times
 - ✅ One ESP can drive many shutters (one `cover:` block each)
 - ✅ Built-in **sniffer**: press an unknown remote and the log prints the exact
@@ -88,9 +90,9 @@ Without one the range is far too short to pair or control the motor.
 
 ## Install
 
-1. Copy the `components/` folder next to your ESPHome YAML, so you have
-   `<config>/esphome/components/wistar/…`.
-2. Use the config below (see `example.yaml`). Framework must be **`esp-idf`**.
+1. Use the config below (see `example.yaml`). Framework must be **`esp-idf`**.
+2. ESPHome downloads the component from GitHub, there is nothing to copy
+   ([updates](#updates)).
 3. Compile & flash.
 4. Add the device in Home Assistant (Settings → Devices & Services → ESPHome).
 
@@ -102,10 +104,9 @@ esp32:
     type: esp-idf
 
 external_components:
-  - source:
-      type: local
-      path: components
+  - source: github://jasonxcool/esphome-rollus-wistar-cover@main
     components: [wistar]
+    refresh: 1h
 
 spi:
   clk_pin: 4
@@ -164,6 +165,23 @@ button:
       - wistar.pair: rollo1
 ```
 
+### Updates
+
+With `source: github://…@main`, ESPHome fetches the component itself. To update,
+install the device again in ESPHome; `refresh: 1h` means it looks for a new
+version at most once an hour. Nothing changes on the device until you install.
+
+To stay on one version, replace `main` with a commit ID. To use local files
+instead, copy the `components/` folder next to your YAML and use:
+
+```yaml
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [wistar]
+```
+
 ### Replace the address placeholders
 
 The addresses in this README and in `example.yaml` are placeholders. ESPHome
@@ -173,7 +191,7 @@ reports an error until you replace the letters with hex digits (`0`–`9`,
 | Placeholder | Replace with |
 |-------------|--------------|
 | `0xXXXXFF` (`address`) | Invent 4 hex digits for `XXXX` and keep the `FF`. Pick a different value for every shutter, and do not change it after pairing, or you have to pair again. |
-| `0xYYYYYY`, `0xZZZZZZ` (`remote_address`) | The 6 digits of your own remote. Leave the option out for the first flash, press a button on the remote and copy the value after `rxaddr` from the log ([details](#receiving-the-physical-remote-state-sync)). |
+| `0xYYYYYY`, `0xZZZZZZ` (`remote_address`) | The 6 digits of your own remote. Leave the option out for the first flash, press a button on the remote and copy the value after `rxaddr` from the log ([details](#receiving-the-physical-remote-state-sync)). Or leave it out for good and [learn the remote with a button](#learning-remotes-with-a-button). |
 
 Also put `cc1101.begin_rx` in `esphome: → on_boot:` (priority `-100`) so the
 radio starts listening after boot — see `example.yaml`.
@@ -220,6 +238,44 @@ mirrored:
     remote_address: [0xYYYYYY, 0xZZZZZZ]
 ```
 
+### Learning remotes with a button
+
+Instead of copying the address from the log, let the ESP learn it:
+
+```yaml
+cover:
+  - platform: wistar
+    # ...
+    remote_status:
+      name: "Shutter 1 remotes"
+
+button:
+  - platform: template
+    name: "Shutter 1 learn remote"
+    on_press:
+      - wistar.learn_remote: rollo1
+  - platform: template
+    name: "Shutter 1 forget remotes"
+    on_press:
+      - wistar.forget_remotes: rollo1
+```
+
+1. Press "learn remote" in Home Assistant.
+2. Within 30 seconds, press a key on the remote (STOP is a good choice, the
+   shutter does not start moving). On a multi-channel remote, select the
+   shutter's channel first.
+3. `remote_status` shows the address that was learned (texts are in German).
+
+- Each shutter learns its own remotes, up to 8 in addition to `remote_address`.
+  They are stored in flash.
+- The ESP takes the first remote it hears. If that was a neighbor's, use
+  `wistar.forget_remotes` and try again. It removes all learned remotes of this
+  shutter, those in `remote_address` stay.
+- Learning only affects what Home Assistant sees. It does not pair anything with
+  the motor.
+- The [events](#remote-buttons-as-events) still need the address in the YAML; you
+  can copy it from `remote_status`.
+
 ## Long STOP press (stored position)
 
 Holding STOP on the remote sends the motor to a position stored in the motor
@@ -241,6 +297,21 @@ component where that position is, and Home Assistant follows the move:
 - Without `favorite_position`, a long STOP is treated like a short one.
 - If Home Assistant starts moving on a slightly longer tap but the shutter does
   not, raise `favorite_hold_time`.
+
+### Setting the percentage in Home Assistant
+
+With `favorite_number`, each shutter gets its own slider for this value, so you
+can correct it without installing again:
+
+```yaml
+    favorite_position: 23%     # starting value
+    favorite_number:
+      name: "Shutter 1 favorite position"
+```
+
+The slider only changes what Home Assistant displays, not where the motor goes.
+The value is stored in flash and applies until you change `favorite_position` in
+the YAML.
 
 ### Moving there from Home Assistant
 
@@ -340,6 +411,8 @@ button:
 | `favorite_position` | optional | percentage, e.g. `23%`: the position stored in the motor that a long STOP on the remote moves to. Needs `open_duration` / `close_duration`. |
 | `favorite_hold_time` | optional | how long STOP must be held to count as long, default `400ms` |
 | `calibration_status` | optional | text sensor that guides through [measuring the travel times](#measuring-the-travel-times) and shows the result |
+| `favorite_number` | optional | slider for `favorite_position` in Home Assistant, separate for each shutter ([details](#setting-the-percentage-in-home-assistant)) |
+| `remote_status` | optional | text sensor for [learning remotes](#learning-remotes-with-a-button), lists the known ones |
 | `initial_counter` | optional | default `0x80` |
 
 ## Notes

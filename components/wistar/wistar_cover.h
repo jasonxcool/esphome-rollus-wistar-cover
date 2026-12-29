@@ -8,6 +8,9 @@
 #include "esphome/components/cover/cover.h"
 #include "esphome/components/remote_transmitter/remote_transmitter.h"
 #include "esphome/components/remote_base/remote_base.h"
+#ifdef USE_NUMBER
+#include "esphome/components/number/number.h"
+#endif
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
@@ -30,6 +33,18 @@ struct StoredDurations {
   uint32_t yaml_close;
   uint32_t open;
   uint32_t close;
+};
+
+// In Home Assistant eingestellte Lieblingsposition, gleiches Prinzip.
+struct StoredFavorite {
+  float yaml;
+  float value;
+};
+
+// Per Knopf angelernte Fernbedienungen (0 = freier Platz).
+static constexpr size_t MAX_LEARNED_REMOTES = 8;
+struct StoredRemotes {
+  uint32_t address[MAX_LEARNED_REMOTES];
 };
 
 class WistarCover : public cover::Cover, public Component {
@@ -57,6 +72,9 @@ class WistarCover : public cover::Cover, public Component {
     for (auto r : this->remote_addresses_)
       if (r == a)
         return true;
+    for (auto r : this->learned_.address)
+      if (r != 0 && r == a)
+        return true;
     return false;
   }
 
@@ -74,7 +92,13 @@ class WistarCover : public cover::Cover, public Component {
 
 #ifdef USE_TEXT_SENSOR
   void set_calibration_status(text_sensor::TextSensor *s) { this->calibration_status_ = s; }
+  void set_remote_status(text_sensor::TextSensor *s) { this->remote_status_ = s; }
 #endif
+#ifdef USE_NUMBER
+  void set_favorite_number(number::Number *n) { this->favorite_number_ = n; }
+#endif
+  // Lieblingsposition aus Home Assistant ändern (0..1), bleibt gespeichert.
+  void change_favorite_position(float p);
 
   // Anlernen: AUF+AB, dann 1,5 s später STOPP.
   void pair();
@@ -82,6 +106,12 @@ class WistarCover : public cover::Cover, public Component {
   void go_favorite();
   // Laufzeiten einmessen: startet bzw. schaltet einen Schritt weiter.
   void calibrate();
+
+  // Fernbedienung anlernen: Das nächste empfangene Telegramm wird übernommen.
+  void learn_remote();
+  void forget_remotes();
+  // Vom Decoder vor der Zuordnung aufgerufen.
+  void offer_remote(uint32_t from);
 
  protected:
   uint8_t next_counter_();
@@ -92,6 +122,10 @@ class WistarCover : public cover::Cover, public Component {
   void start_favorite_tracking_();
   void set_status_(const std::string &text);
   void load_durations_();
+  void load_favorite_();
+  void load_remotes_();
+  void set_remote_status_(const std::string &text);
+  std::string known_remotes_() const;
 
   bool has_durations_() const { return this->open_duration_ > 0 && this->close_duration_ > 0; }
   void start_direction_(cover::CoverOperation dir);
@@ -138,10 +172,36 @@ class WistarCover : public cover::Cover, public Component {
   uint32_t yaml_open_duration_{0};
   uint32_t yaml_close_duration_{0};
   ESPPreferenceObject dur_pref_;
+
+  // Regler für die Lieblingsposition
+  float yaml_favorite_position_{-1.0f};
+  ESPPreferenceObject fav_pref_;
+
+  // Angelernte Fernbedienungen
+  bool learning_{false};
+  uint32_t learn_start_{0};
+  StoredRemotes learned_{};
+  ESPPreferenceObject remotes_pref_;
+#ifdef USE_NUMBER
+  number::Number *favorite_number_{nullptr};
+#endif
 #ifdef USE_TEXT_SENSOR
   text_sensor::TextSensor *calibration_status_{nullptr};
+  text_sensor::TextSensor *remote_status_{nullptr};
 #endif
 };
+
+#ifdef USE_NUMBER
+// Regler für die Lieblingsposition eines Rollladens (0-100 %).
+class WistarFavoriteNumber : public number::Number {
+ public:
+  void set_cover(WistarCover *cover) { this->cover_ = cover; }
+
+ protected:
+  void control(float value) override { this->cover_->change_favorite_position(value / 100.0f); }
+  WistarCover *cover_{nullptr};
+};
+#endif
 
 // --- Empfänger (RX) ---------------------------------------------------------
 // Registriert ein Cover beim globalen Decoder (ruft jedes Cover in setup() auf).
@@ -176,6 +236,24 @@ template<typename... Ts> class WistarCalibrateAction : public Action<Ts...> {
  public:
   explicit WistarCalibrateAction(WistarCover *cover) : cover_(cover) {}
   void play(const Ts &...x) override { this->cover_->calibrate(); }
+
+ protected:
+  WistarCover *cover_;
+};
+
+template<typename... Ts> class WistarLearnRemoteAction : public Action<Ts...> {
+ public:
+  explicit WistarLearnRemoteAction(WistarCover *cover) : cover_(cover) {}
+  void play(const Ts &...x) override { this->cover_->learn_remote(); }
+
+ protected:
+  WistarCover *cover_;
+};
+
+template<typename... Ts> class WistarForgetRemotesAction : public Action<Ts...> {
+ public:
+  explicit WistarForgetRemotesAction(WistarCover *cover) : cover_(cover) {}
+  void play(const Ts &...x) override { this->cover_->forget_remotes(); }
 
  protected:
   WistarCover *cover_;
