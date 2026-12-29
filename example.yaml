@@ -99,18 +99,26 @@ remote_receiver:
 
 # --- Shutters ---------------------------------------------------------------
 # One block per shutter.
-#   address        = the ESP's OWN transmit identity (24-bit, ends in 0xFF)
+# The X and Y below are PLACEHOLDERS: ESPHome reports an error until you replace
+# them with hex digits (0-9, A-F).
+#   address        = the ESP's OWN transmit identity (24-bit, ends in 0xFF).
+#                    Invent the 4 digits for XXXX yourself, keep the FF.
+#                    Use a different value for every shutter.
 #   remote_address = your PHYSICAL remote, to mirror its presses in HA.
-#                    Read it from the log line: wistar.rx ... rxaddr=0x......
+#                    Flash once without it, press a button on the remote and
+#                    copy all 6 digits from the log: wistar.rx ... rxaddr: 0x......
 cover:
   - platform: wistar
     id: rollo1
     name: "Shutter 1"
     transmitter_id: rf_tx
-    address: 0xA42CFF          # invent: 4 hex digits + FF
-    remote_address: 0x2E9A00   # optional: your real remote (from the log)
+    address: 0xXXXXFF            # replace XXXX: 4 hex digits you invent + FF
+    # remote_address: 0xYYYYYY   # optional: your remote, 6 digits from the log
+    #                            # several remotes: [0xYYYYYY, 0xZZZZZZ]
     open_duration: 25s         # optional, enables position
     close_duration: 25s
+    # favorite_position: 23%   # optional: the position stored in the motor,
+    #                          # reached by holding STOP on the remote
 
 button:
   - platform: template

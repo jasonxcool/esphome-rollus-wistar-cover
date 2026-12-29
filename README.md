@@ -34,6 +34,9 @@ feedback welcome.
 - ✅ Pairs as an **extra** remote (your original remote still works)
 - ✅ **Listens to the physical remote** — pressing it updates the HA state /
   position live (set `remote_address`), **on the same single GDO0 pin**
+- ✅ Several remotes per shutter (`remote_address` accepts a list)
+- ✅ Recognizes a **long STOP press** on the remote and follows the move to the
+  position stored in the motor (`favorite_position`)
 - ✅ Optional **position estimate** (0–100 %) from measured travel times
 - ✅ One ESP can drive many shutters (one `cover:` block each)
 - ✅ Built-in **sniffer**: press an unknown remote and the log prints the exact
@@ -146,8 +149,8 @@ cover:
     id: rollo1
     name: "Shutter 1"
     transmitter_id: rf_tx
-    address: 0xA42CFF          # the ESP's OWN transmit identity (ends in FF)
-    remote_address: 0x2E9A00   # optional: your physical remote (from the log)
+    address: 0xXXXXFF            # replace XXXX: 4 hex digits you invent + FF
+    # remote_address: 0xYYYYYY   # optional: your physical remote (from the log)
     open_duration: 25s         # optional, enables position
     close_duration: 25s
 
@@ -157,6 +160,17 @@ button:
     on_press:
       - wistar.pair: rollo1
 ```
+
+### Replace the address placeholders
+
+The addresses in this README and in `example.yaml` are placeholders. ESPHome
+reports an error until you replace the letters with hex digits (`0`–`9`,
+`A`–`F`):
+
+| Placeholder | Replace with |
+|-------------|--------------|
+| `0xXXXXFF` (`address`) | Invent 4 hex digits for `XXXX` and keep the `FF`. Pick a different value for every shutter, and do not change it after pairing, or you have to pair again. |
+| `0xYYYYYY`, `0xZZZZZZ` (`remote_address`) | The 6 digits of your own remote. Leave the option out for the first flash, press a button on the remote and copy the value after `rxaddr` from the log ([details](#receiving-the-physical-remote-state-sync)). |
 
 Also put `cc1101.begin_rx` in `esphome: → on_boot:` (priority `-100`) so the
 radio starts listening after boot — see `example.yaml`.
@@ -186,23 +200,58 @@ remotes. So no counter conflict: the two run independently.
 1. Flash with the `remote_receiver` wired up (see above) and open the ESPHome log.
 2. Press any button on the physical remote. The built-in sniffer prints:
    ```
-   [wistar.rx] Frame .. .. .. | CRC=OK cmd=0x80 ... rxaddr=0x2E9A00
-   [wistar.rx] Unknown remote -> rxaddr: 0x2E9A00 | key: UP
-   [wistar.rx] >>> add 'remote_address: 0x2E9A00' to the matching cover.
+   [wistar.rx] Frame .. .. .. | CRC=OK cmd=0x80 ... rxaddr=0xYYYYYY
+   [wistar.rx] Unknown remote -> rxaddr: 0xYYYYYY | key: UP
+   [wistar.rx] >>> add 'remote_address: 0xYYYYYY' to the matching cover.
    ```
-3. Copy that `rxaddr` value into the shutter's `remote_address:` and re-flash.
+3. Copy that `rxaddr` value (6 hex digits in place of `YYYYYY`) into the shutter's
+   `remote_address:` and re-flash.
 
 Now pressing the handheld updates Home Assistant live. Each shutter can listen
 for its own remote; the 4-channel remotes send a different identity per channel.
+
+**Several remotes for one shutter:** give a list, and a press on any of them is
+mirrored:
+
+```yaml
+    remote_address: [0xYYYYYY, 0xZZZZZZ]
+```
+
+## Long STOP press (stored position)
+
+Holding STOP on the remote sends the motor to a position stored in the motor
+itself. The remote simply repeats the normal STOP telegram while the button is
+held (about every 58 ms), and the motor does not report where it goes. Tell the
+component where that position is, and Home Assistant follows the move:
+
+```yaml
+    open_duration: 25s
+    close_duration: 25s
+    favorite_position: 23%
+```
+
+- STOP held for `favorite_hold_time` (default `400ms`) or longer counts as long;
+  the estimate then runs to `favorite_position`. The ESP transmits nothing.
+- A short STOP still just stops, also during that move.
+- To find the value, fully open the shutter, hold STOP, and estimate how far
+  open it is when it comes to rest (0 % = closed, 100 % = open).
+- Without `favorite_position`, a long STOP is treated like a short one.
+- If Home Assistant starts moving on a slightly longer tap but the shutter does
+  not, raise `favorite_hold_time`.
+
+This only mirrors the remote; the stored position cannot be set or triggered
+from Home Assistant.
 
 ## Config options (`cover:` platform `wistar`)
 
 | Option | Required | Description |
 |--------|----------|-------------|
-| `address` | yes | 24-bit, must end in `0xFF` (e.g. `0xA42CFF`). The ESP's **own** transmit identity. Unique per shutter, different from your real remote. |
+| `address` | yes | 24-bit, must end in `0xFF` (`0xXXXXFF`, invent the 4 digits for `XXXX`). The ESP's **own** transmit identity. Unique per shutter, different from your real remote. |
 | `transmitter_id` | yes | your `remote_transmitter` id |
-| `remote_address` | optional | 24-bit identity of your **physical** remote to listen for (from the log, e.g. `0x2E9A00`). Enables live state sync. Any value — no `0xFF` requirement. |
+| `remote_address` | optional | 24-bit identity of your **physical** remote to listen for (`0xYYYYYY`, 6 digits from the log). Enables live state sync. Any value — no `0xFF` requirement. A list listens to several remotes. |
 | `open_duration` / `close_duration` | optional | both or neither; enables the 0–100 % position estimate |
+| `favorite_position` | optional | percentage, e.g. `23%`: the position stored in the motor that a long STOP on the remote moves to. Needs `open_duration` / `close_duration`. |
+| `favorite_hold_time` | optional | how long STOP must be held to count as long, default `400ms` |
 | `initial_counter` | optional | default `0x80` |
 
 ## Notes

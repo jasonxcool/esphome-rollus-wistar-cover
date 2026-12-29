@@ -41,6 +41,9 @@ wahrscheinlich auch; Rückmeldungen willkommen.
 - ✅ **Hört die physische Fernbedienung mit** — ein Druck darauf aktualisiert
   Zustand/Position in HA live (`remote_address` setzen), **auf demselben einen
   GDO0-Pin**
+- ✅ Mehrere Fernbedienungen pro Rollladen (`remote_address` nimmt eine Liste an)
+- ✅ Erkennt **langes STOPP** auf der Fernbedienung und führt die Fahrt in die im
+  Motor gespeicherte Position mit (`favorite_position`)
 - ✅ Optionale **Positionsanzeige** (0–100 %) aus gemessenen Laufzeiten
 - ✅ Ein ESP steuert viele Rollläden (je ein `cover:`-Block)
 - ✅ Eingebauter **Sniffer**: eine unbekannte FB drücken → das Log zeigt die
@@ -98,6 +101,17 @@ Ohne Antenne ist die Reichweite viel zu gering zum Anlernen und Steuern.
 
 (Beispielkonfiguration siehe `example.yaml` bzw. die englische README.)
 
+### Platzhalter bei den Adressen ersetzen
+
+Die Adressen in dieser README und in `example.yaml` sind Platzhalter. ESPHome
+meldet einen Fehler, bis du die Buchstaben durch Hex-Ziffern (`0`–`9`, `A`–`F`)
+ersetzt:
+
+| Platzhalter | Ersetzen durch |
+|-------------|----------------|
+| `0xXXXXFF` (`address`) | Denk dir für `XXXX` 4 Hex-Ziffern aus und lass das `FF` stehen. Nimm für jeden Rollladen einen anderen Wert und ändere ihn nach dem Anlernen nicht mehr, sonst musst du neu anlernen. |
+| `0xYYYYYY`, `0xZZZZZZ` (`remote_address`) | Die 6 Ziffern deiner eigenen Fernbedienung. Lass die Option beim ersten Flashen weg, drück eine Taste der Fernbedienung und übernimm den Wert hinter `rxaddr` aus dem Log ([Details](#fernbedienung-mithören-zustands-sync)). |
+
 ## Anlernen
 
 Der ESP meldet sich als zusätzlicher Sender an (Kopier-Methode), das Original
@@ -124,23 +138,57 @@ Fernbedienungen. Dadurch kein Zähler-Konflikt: beide laufen unabhängig.
 1. Mit verdrahtetem `remote_receiver` flashen (siehe oben) und das ESPHome-Log öffnen.
 2. Eine Taste der physischen FB drücken. Der Sniffer gibt aus:
    ```
-   [wistar.rx] Frame .. .. .. | CRC=OK cmd=0x80 ... rxaddr=0x2E9A00
-   [wistar.rx] Unbekannte FB -> rxaddr: 0x2E9A00 | Taste: AUF
-   [wistar.rx] >>> Beim passenden cover 'remote_address: 0x2E9A00' eintragen.
+   [wistar.rx] Frame .. .. .. | CRC=OK cmd=0x80 ... rxaddr=0xYYYYYY
+   [wistar.rx] Unbekannte FB -> rxaddr: 0xYYYYYY | Taste: AUF
+   [wistar.rx] >>> Beim passenden cover 'remote_address: 0xYYYYYY' eintragen.
    ```
-3. Diesen `rxaddr`-Wert als `remote_address:` beim Rollladen eintragen und neu flashen.
+3. Diesen `rxaddr`-Wert (6 Hex-Ziffern statt `YYYYYY`) als `remote_address:` beim Rollladen eintragen und neu flashen.
 
 Jetzt aktualisiert ein Druck auf die FB Home Assistant live. Jeder Rollladen kann
 seine eigene FB mithören; die 4-Kanal-Fernbedienungen senden je Kanal eine andere Identität.
+
+**Mehrere Fernbedienungen für einen Rollladen:** als Liste angeben, dann wird
+jede davon gespiegelt:
+
+```yaml
+    remote_address: [0xYYYYYY, 0xZZZZZZ]
+```
+
+## Langes STOPP (gespeicherte Position)
+
+Hältst du STOPP auf der Fernbedienung gedrückt, fährt der Motor in eine Position,
+die im Motor selbst gespeichert ist. Die Fernbedienung wiederholt dabei nur das
+normale STOPP-Telegramm (etwa alle 58 ms), und der Motor meldet nicht, wohin er
+fährt. Trägst du die Position ein, führt Home Assistant die Fahrt mit:
+
+```yaml
+    open_duration: 25s
+    close_duration: 25s
+    favorite_position: 23%
+```
+
+- Ab `favorite_hold_time` (Standard `400ms`) gilt STOPP als lang, die Anzeige
+  läuft dann bis `favorite_position`. Der ESP sendet dabei nichts.
+- Kurzes STOPP hält weiterhin nur an, auch während dieser Fahrt.
+- So findest du den Wert: Rollladen ganz auffahren, STOPP halten und schätzen,
+  wie weit er am Ende offen ist (0 % = zu, 100 % = auf).
+- Ohne `favorite_position` zählt langes STOPP wie kurzes.
+- Läuft die Anzeige schon bei etwas längerem Tippen los, der Rollladen aber
+  nicht, `favorite_hold_time` erhöhen.
+
+Das spiegelt nur die Fernbedienung. Die gespeicherte Position lässt sich aus
+Home Assistant weder ändern noch anfahren.
 
 ## Konfig-Optionen (`cover:`-Platform `wistar`)
 
 | Option | Pflicht | Beschreibung |
 |--------|---------|--------------|
-| `address` | ja | 24-Bit, muss auf `0xFF` enden (z. B. `0xA42CFF`). Die **eigene** Sende-Identität des ESP. Je Rollladen eindeutig, anders als deine echte Fernbedienung. |
+| `address` | ja | 24-Bit, muss auf `0xFF` enden (`0xXXXXFF`, die 4 Ziffern für `XXXX` denkst du dir aus). Die **eigene** Sende-Identität des ESP. Je Rollladen eindeutig, anders als deine echte Fernbedienung. |
 | `transmitter_id` | ja | die ID deines `remote_transmitter` |
-| `remote_address` | optional | 24-Bit-Identität deiner **physischen** FB zum Mithören (aus dem Log, z. B. `0x2E9A00`). Aktiviert den Live-Zustands-Sync. Beliebiger Wert — keine `0xFF`-Pflicht. |
+| `remote_address` | optional | 24-Bit-Identität deiner **physischen** FB zum Mithören (`0xYYYYYY`, 6 Ziffern aus dem Log). Aktiviert den Live-Zustands-Sync. Beliebiger Wert — keine `0xFF`-Pflicht. Eine Liste hört mehrere FBs mit. |
 | `open_duration` / `close_duration` | optional | beide oder keine; aktiviert die 0–100 %-Positionsschätzung |
+| `favorite_position` | optional | Prozentwert, z. B. `23%`: die im Motor gespeicherte Position, die langes STOPP auf der FB anfährt. Braucht `open_duration` / `close_duration`. |
+| `favorite_hold_time` | optional | ab welcher Haltedauer STOPP als lang gilt, Standard `400ms` |
 | `initial_counter` | optional | Standard `0x80` |
 
 ## Hinweise

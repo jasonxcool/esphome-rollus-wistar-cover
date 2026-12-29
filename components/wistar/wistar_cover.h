@@ -23,16 +23,25 @@ class WistarCover : public cover::Cover, public Component {
   void set_open_duration(uint32_t ms) { this->open_duration_ = ms; }
   void set_close_duration(uint32_t ms) { this->close_duration_ = ms; }
 
+  // Im Motor gespeicherte Position, die ein langes STOPP der Fernbedienung anfährt.
+  void set_favorite_position(float p) { this->favorite_position_ = p; }
+  void set_favorite_hold_time(uint32_t ms) { this->favorite_hold_time_ = ms; }
+
   uint32_t get_address() const { return this->address_; }
 
-  void set_remote_address(uint32_t a) { this->remote_address_ = a; }
-  uint32_t get_remote_address() const { return this->remote_address_; }
+  void add_remote_address(uint32_t a) { this->remote_addresses_.push_back(a); }
+  bool has_remote_address(uint32_t a) const {
+    for (auto r : this->remote_addresses_)
+      if (r == a)
+        return true;
+    return false;
+  }
 
   // Wird vom Empfänger-Decoder aufgerufen, wenn ein Telegramm der physischen
   // Fernbedienung (remote_address) empfangen wurde: spiegelt die Fahrt in
   // Home Assistant, ohne selbst zu senden. Kein Zähler-Sync, weil der ESP unter
   // einer eigenen Identität (address) sendet.
-  void apply_remote_command(uint8_t command);
+  void apply_remote_command(uint8_t command, uint32_t from);
 
   void setup() override;
   void loop() override;
@@ -52,12 +61,13 @@ class WistarCover : public cover::Cover, public Component {
   void start_direction_(cover::CoverOperation dir);
   // Wie start_direction_, aber OHNE Funk zu senden (für empfangene FB-Befehle).
   void passive_start_(cover::CoverOperation dir, float target);
+  void handle_remote_stop_(uint32_t from);
   void recompute_position_();
   void save_position_();
 
   remote_transmitter::RemoteTransmitterComponent *transmitter_{nullptr};
   uint32_t address_{0};
-  uint32_t remote_address_{0};  // physische FB zum Mithören (0 = keine)
+  std::vector<uint32_t> remote_addresses_;  // physische FBs zum Mithören (leer = keine)
   uint8_t initial_counter_{0x80};
   uint8_t counter_{0x80};
   ESPPreferenceObject pref_;       // Zähler (Rolling Code)
@@ -69,6 +79,17 @@ class WistarCover : public cover::Cover, public Component {
   float target_position_{0};
   uint32_t last_recompute_time_{0};
   uint32_t last_publish_time_{0};
+  // true = Fahrt wurde nur mitgehört; am Ziel wird dann NICHT gefunkt.
+  bool passive_{false};
+
+  // Langes STOPP der Fernbedienung (favorite_position_ < 0 = nicht konfiguriert)
+  float favorite_position_{-1.0f};
+  uint32_t favorite_hold_time_{400};
+  bool stop_pressed_{false};      // zuletzt empfangener Befehl war STOPP
+  bool stop_long_handled_{false}; // langer Druck wurde schon ausgewertet
+  uint32_t stop_from_{0};
+  uint32_t stop_first_time_{0};
+  uint32_t stop_last_time_{0};
 };
 
 // --- Empfänger (RX) ---------------------------------------------------------

@@ -14,6 +14,10 @@ static const int SILENCE_APRES_PREAMBULE = 4060;
 static const int SILENCE_ENTRE_TRAMES = 6190;
 static const int REPETITIONS = 4;
 
+// Solange STOPP gehalten wird, kommt etwa alle 58 ms ein Telegramm. Erst eine
+// längere Pause bedeutet, dass die Taste losgelassen wurde.
+static const uint32_t STOP_RELEASE_GAP_MS = 250;
+
 static void append_level(remote_base::RawTimings &t, bool on, int us) {
   int32_t v = on ? us : -us;
   if (!t.empty() && ((t.back() > 0) == on))
@@ -134,6 +138,7 @@ void WistarCover::start_direction_(cover::CoverOperation dir) {
     default:
       return;
   }
+  this->passive_ = false;
   this->current_operation = dir;
   this->last_recompute_time_ = millis();
   this->last_publish_time_ = millis();
@@ -153,8 +158,9 @@ void WistarCover::loop() {
   if (reached) {
     this->position = this->target_position_;
     const bool is_endstop = (this->target_position_ <= cover::COVER_CLOSED || this->target_position_ >= cover::COVER_OPEN);
-    if (is_endstop) {
-      // Motor stoppt selbst an der Endlage – kein STOPP-Funk nötig.
+    if (is_endstop || this->passive_) {
+      // Motor stoppt selbst (Endlage bzw. gespeicherte Position nach langem
+      // STOPP auf der Fernbedienung) – kein STOPP-Funk nötig.
       this->current_operation = cover::COVER_OPERATION_IDLE;
     } else {
       // Zwischenposition erreicht: aktiv stoppen.
@@ -239,6 +245,7 @@ void WistarCover::passive_start_(cover::CoverOperation dir, float target) {
   }
   // Mit Laufzeiten: Positionsschätzung starten; loop() fährt bis zur Endlage
   // und geht dort von selbst auf IDLE (kein STOPP-Funk nötig).
+  this->passive_ = true;
   this->target_position_ = target;
   this->current_operation = dir;
   this->last_recompute_time_ = millis();
@@ -246,29 +253,61 @@ void WistarCover::passive_start_(cover::CoverOperation dir, float target) {
   this->publish_state();
 }
 
-void WistarCover::apply_remote_command(uint8_t command) {
+void WistarCover::handle_remote_stop_(uint32_t from) {
+  const uint32_t now = millis();
+  const bool same_press = this->stop_pressed_ && this->stop_from_ == from &&
+                          (now - this->stop_last_time_) < STOP_RELEASE_GAP_MS;
+  this->stop_last_time_ = now;
+
+  if (!same_press) {
+    // Neuer Tastendruck: anhalten und aktuelle Position festhalten.
+    this->stop_pressed_ = true;
+    this->stop_long_handled_ = false;
+    this->stop_from_ = from;
+    this->stop_first_time_ = now;
+    this->recompute_position_();
+    this->current_operation = cover::COVER_OPERATION_IDLE;
+    this->save_position_();
+    this->publish_state();
+    ESP_LOGI(TAG, "FB STOPP  -> Sync  remote=0x%06X", static_cast<unsigned>(from));
+    return;
+  }
+
+  // Wiederholung desselben Tastendrucks: nur noch auf "lang genug" prüfen.
+  if (this->stop_long_handled_ || this->favorite_position_ < 0.0f ||
+      (now - this->stop_first_time_) < this->favorite_hold_time_)
+    return;
+  this->stop_long_handled_ = true;
+
+  ESP_LOGI(TAG, "FB STOPP lang -> gespeicherte Position %.0f%%  remote=0x%06X",
+           this->favorite_position_ * 100.0f, static_cast<unsigned>(from));
+  if (this->favorite_position_ == this->position)
+    return;
+  this->passive_start_(this->favorite_position_ > this->position ? cover::COVER_OPERATION_OPENING
+                                                                 : cover::COVER_OPERATION_CLOSING,
+                       this->favorite_position_);
+}
+
+void WistarCover::apply_remote_command(uint8_t command, uint32_t from) {
+  if (command != CMD_STOP)
+    this->stop_pressed_ = false;
   switch (command) {
     case CMD_HAUT:
       ESP_LOGI(TAG, "FB AUF    -> Sync  remote=0x%06X",
-               static_cast<unsigned>(this->remote_address_));
+               static_cast<unsigned>(from));
       this->passive_start_(cover::COVER_OPERATION_OPENING, cover::COVER_OPEN);
       break;
     case CMD_BAS:
       ESP_LOGI(TAG, "FB AB     -> Sync  remote=0x%06X",
-               static_cast<unsigned>(this->remote_address_));
+               static_cast<unsigned>(from));
       this->passive_start_(cover::COVER_OPERATION_CLOSING, cover::COVER_CLOSED);
       break;
     case CMD_STOP:
-      this->recompute_position_();  // aktuelle Position festhalten
-      this->current_operation = cover::COVER_OPERATION_IDLE;
-      this->save_position_();
-      this->publish_state();
-      ESP_LOGI(TAG, "FB STOPP  -> Sync  remote=0x%06X",
-               static_cast<unsigned>(this->remote_address_));
+      this->handle_remote_stop_(from);
       break;
     case CMD_APPAIRAGE:
       ESP_LOGI(TAG, "FB ANLERNEN empfangen  remote=0x%06X",
-               static_cast<unsigned>(this->remote_address_));
+               static_cast<unsigned>(from));
       break;
     default:
       break;
@@ -302,7 +341,7 @@ void wistar_note_tx() {
 
 static WistarCover *find_cover_by_remote_address_(uint32_t addr) {
   for (auto *c : g_wistar_covers)
-    if (c->get_remote_address() != 0 && c->get_remote_address() == addr)
+    if (c->has_remote_address(addr))
       return c;
   return nullptr;
 }
@@ -414,7 +453,7 @@ void wistar_feed_rx(const std::vector<int32_t> &pulses) {
         if (cov != nullptr) {
           ESP_LOGI(RX_TAG, "FB-Befehl %s von 0x%06X -> Cover spiegeln",
                    cmd_name_(command), static_cast<unsigned>(rx_addr));
-          cov->apply_remote_command(command);
+          cov->apply_remote_command(command, rx_addr);
         } else {
           ESP_LOGW(RX_TAG, "Unbekannte FB -> rxaddr: 0x%06X | Taste: %s",
                    static_cast<unsigned>(rx_addr), cmd_name_(command));
