@@ -1,15 +1,18 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation
-from esphome.components import cover, remote_transmitter
-from esphome.const import CONF_ID, CONF_ADDRESS
+from esphome.components import cover, remote_transmitter, text_sensor
+from esphome.const import CONF_ID, CONF_ADDRESS, ENTITY_CATEGORY_DIAGNOSTIC
 
 from . import wistar_ns
 
 DEPENDENCIES = ["remote_transmitter"]
+AUTO_LOAD = ["text_sensor"]
 
 WistarCover = wistar_ns.class_("WistarCover", cover.Cover, cg.Component)
 WistarPairAction = wistar_ns.class_("WistarPairAction", automation.Action)
+WistarFavoriteAction = wistar_ns.class_("WistarFavoriteAction", automation.Action)
+WistarCalibrateAction = wistar_ns.class_("WistarCalibrateAction", automation.Action)
 
 CONF_TRANSMITTER_ID = "transmitter_id"
 CONF_INITIAL_COUNTER = "initial_counter"
@@ -18,6 +21,7 @@ CONF_CLOSE_DURATION = "close_duration"
 CONF_REMOTE_ADDRESS = "remote_address"
 CONF_FAVORITE_POSITION = "favorite_position"
 CONF_FAVORITE_HOLD_TIME = "favorite_hold_time"
+CONF_CALIBRATION_STATUS = "calibration_status"
 
 
 def _validate_address(value):
@@ -41,6 +45,10 @@ def _validate_durations(config):
     if CONF_FAVORITE_POSITION in config and not has_open:
         raise cv.Invalid(
             "favorite_position braucht open_duration und close_duration"
+        )
+    if CONF_CALIBRATION_STATUS in config and not has_open:
+        raise cv.Invalid(
+            "calibration_status braucht open_duration und close_duration"
         )
     return config
 
@@ -68,6 +76,11 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(
                 CONF_FAVORITE_HOLD_TIME, default="400ms"
             ): cv.positive_time_period_milliseconds,
+            # Textsensor, der durch das Einmessen (wistar.calibrate) führt.
+            cv.Optional(CONF_CALIBRATION_STATUS): text_sensor.text_sensor_schema(
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                icon="mdi:timer-cog-outline",
+            ),
         }
     )
     .extend(cv.COMPONENT_SCHEMA),
@@ -95,14 +108,27 @@ async def to_code(config):
                 config[CONF_FAVORITE_HOLD_TIME].total_milliseconds
             )
         )
+    if CONF_CALIBRATION_STATUS in config:
+        sens = await text_sensor.new_text_sensor(config[CONF_CALIBRATION_STATUS])
+        cg.add(var.set_calibration_status(sens))
 
 
-WISTAR_PAIR_SCHEMA = automation.maybe_simple_id(
+WISTAR_ACTION_SCHEMA = automation.maybe_simple_id(
     {cv.Required(CONF_ID): cv.use_id(WistarCover)}
 )
 
 
-@automation.register_action("wistar.pair", WistarPairAction, WISTAR_PAIR_SCHEMA)
-async def wistar_pair_to_code(config, action_id, template_arg, args):
+# Lieblingsposition: sendet ein langes STOPP.
+@automation.register_action(
+    "wistar.favorite", WistarFavoriteAction, WISTAR_ACTION_SCHEMA, synchronous=True
+)
+# Laufzeiten einmessen: jeder Aufruf schaltet einen Schritt weiter.
+@automation.register_action(
+    "wistar.calibrate", WistarCalibrateAction, WISTAR_ACTION_SCHEMA, synchronous=True
+)
+@automation.register_action(
+    "wistar.pair", WistarPairAction, WISTAR_ACTION_SCHEMA, synchronous=True
+)
+async def wistar_action_to_code(config, action_id, template_arg, args):
     paren = await cg.get_variable(config[CONF_ID])
     return cg.new_Pvariable(action_id, template_arg, paren)

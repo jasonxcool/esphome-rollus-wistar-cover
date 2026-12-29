@@ -119,9 +119,35 @@ cover:
     close_duration: 25s
     # favorite_position: 23%   # optional: the position stored in the motor,
     #                          # reached by holding STOP on the remote
+    calibration_status:        # optional, guides through wistar.calibrate
+      name: "Shutter 1 travel time"
 
 button:
   - platform: template
     name: "Shutter 1 pair"
     on_press:
       - wistar.pair: rollo1
+
+  # Sends a long STOP: the shutter moves to the position stored in the motor.
+  - platform: template
+    name: "Shutter 1 favorite"
+    icon: "mdi:star"
+    on_press:
+      - wistar.favorite: rollo1
+
+  # Measure the travel times: every press moves on to the next step,
+  # "Shutter 1 travel time" says what to do. STOP cancels.
+  - platform: template
+    name: "Shutter 1 calibrate"
+    icon: "mdi:timer-cog-outline"
+    entity_category: config
+    on_press:
+      - wistar.calibrate: rollo1
+
+# --- Remote buttons as events for automations (optional) ---------------------
+# One block per key: up, stop or down. remote_address as in the cover above.
+# event:
+#   - platform: wistar
+#     name: "Remote 1 up"
+#     remote_address: 0xYYYYYY
+#     key: up

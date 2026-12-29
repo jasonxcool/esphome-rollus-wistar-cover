@@ -44,6 +44,10 @@ wahrscheinlich auch; Rückmeldungen willkommen.
 - ✅ Mehrere Fernbedienungen pro Rollladen (`remote_address` nimmt eine Liste an)
 - ✅ Erkennt **langes STOPP** auf der Fernbedienung und führt die Fahrt in die im
   Motor gespeicherte Position mit (`favorite_position`)
+- ✅ **Fährt die gespeicherte Position aus Home Assistant an** (`wistar.favorite`)
+- ✅ Meldet **Tastendrücke der Fernbedienung als Ereignisse**, kurz und lang, für
+  Automationen
+- ✅ **Misst die Laufzeiten** selbst ein (`wistar.calibrate`)
 - ✅ Optionale **Positionsanzeige** (0–100 %) aus gemessenen Laufzeiten
 - ✅ Ein ESP steuert viele Rollläden (je ein `cover:`-Block)
 - ✅ Eingebauter **Sniffer**: eine unbekannte FB drücken → das Log zeigt die
@@ -176,8 +180,93 @@ fährt. Trägst du die Position ein, führt Home Assistant die Fahrt mit:
 - Läuft die Anzeige schon bei etwas längerem Tippen los, der Rollladen aber
   nicht, `favorite_hold_time` erhöhen.
 
-Das spiegelt nur die Fernbedienung. Die gespeicherte Position lässt sich aus
-Home Assistant weder ändern noch anfahren.
+### Aus Home Assistant anfahren
+
+Die Aktion `wistar.favorite` sendet ein langes STOPP, genau wie die
+Fernbedienung, und der Motor fährt in seine gespeicherte Position:
+
+```yaml
+button:
+  - platform: template
+    name: "Rollo 1 Lieblingsposition"
+    on_press:
+      - wistar.favorite: rollo1
+```
+
+Mit gesetzter `favorite_position` läuft die Positionsanzeige mit. Die gespeicherte
+Position selbst änderst du nur so, wie es die Anleitung des Motors beschreibt,
+nicht aus Home Assistant.
+
+## Tastendrücke der Fernbedienung als Ereignisse
+
+Die Plattform `event` meldet jeden Tastendruck einer physischen Fernbedienung an
+Home Assistant. So kannst du die Fernbedienung in Automationen verwenden. Pro
+Taste ein Block:
+
+```yaml
+event:
+  - platform: wistar
+    name: "Fernbedienung 1 Stopp"
+    remote_address: 0xYYYYYY
+    key: stop
+```
+
+| Option | Pflicht | Beschreibung |
+|--------|---------|--------------|
+| `remote_address` | ja | deine Fernbedienung, gleicher Wert wie beim Cover (auch als Liste) |
+| `key` | ja | `up` (auf), `stop` oder `down` (ab) |
+| `hold_time` | optional | ab wann ein Druck als lang gilt, Standard `400ms` |
+
+| Ereignis | Bedeutung |
+|----------|-----------|
+| `single_press` | kurz gedrückt, gemeldet kurz nach dem Loslassen |
+| `long_press_start` | Taste wird gehalten |
+| `long_press_end` | Taste nach langem Druck losgelassen |
+
+Das sind die Standard-Ereignisse von Home Assistant für Tasten, deshalb
+funktionieren die Tasten-Auslöser damit (ab Home Assistant 2026.12):
+
+```yaml
+triggers:
+  - trigger: button.held
+    target:
+      entity_id: event.fernbedienung_1_stopp
+```
+
+Die Fernbedienung steuert den Rollladen weiter wie bisher, die Ereignisse kommen
+nur dazu.
+
+## Laufzeiten einmessen
+
+Statt mit der Stoppuhr kannst du die Laufzeiten vom ESP messen lassen. Ergänze
+beim Cover `calibration_status` und eine Taste mit der Aktion `wistar.calibrate`:
+
+```yaml
+cover:
+  - platform: wistar
+    # ...
+    open_duration: 25s         # Startwerte, weiterhin nötig
+    close_duration: 25s
+    calibration_status:
+      name: "Rollo 1 Laufzeit"
+
+button:
+  - platform: template
+    name: "Rollo 1 einmessen"
+    on_press:
+      - wistar.calibrate: rollo1
+```
+
+1. Taste drücken. Der Rollladen fährt zu. Erneut drücken, sobald er ganz zu ist.
+2. Er fährt auf. Drücken, sobald er ganz auf ist.
+3. Er fährt zu. Drücken, sobald er ganz zu ist. Fertig.
+
+- `calibration_status` zeigt den nächsten Schritt und danach das Ergebnis.
+- STOPP oder jeder andere Befehl bricht ab, die bisherigen Zeiten gelten weiter.
+  Auch ein Schritt über 3 Minuten bricht ab.
+- Das Ergebnis liegt im Flash und hat Vorrang vor der YAML, bis du dort
+  `open_duration` oder `close_duration` änderst.
+- Prüf danach `favorite_position`, denn der Prozentwert hängt von den Zeiten ab.
 
 ## Konfig-Optionen (`cover:`-Platform `wistar`)
 
@@ -189,6 +278,7 @@ Home Assistant weder ändern noch anfahren.
 | `open_duration` / `close_duration` | optional | beide oder keine; aktiviert die 0–100 %-Positionsschätzung |
 | `favorite_position` | optional | Prozentwert, z. B. `23%`: die im Motor gespeicherte Position, die langes STOPP auf der FB anfährt. Braucht `open_duration` / `close_duration`. |
 | `favorite_hold_time` | optional | ab welcher Haltedauer STOPP als lang gilt, Standard `400ms` |
+| `calibration_status` | optional | Textsensor, der durch das [Einmessen der Laufzeiten](#laufzeiten-einmessen) führt und das Ergebnis zeigt |
 | `initial_counter` | optional | Standard `0x80` |
 
 ## Hinweise
@@ -200,7 +290,9 @@ Home Assistant weder ändern noch anfahren.
   `begin_tx` / `begin_rx` schalten die Richtung; `on_boot` startet im Empfang.
 - Position ist zeitbasiert und `assumed_state`. Zum Synchronisieren einmal ganz auf/zu.
 - Frequenz `433.92MHz`. Falls ein Motor zickt, `433.922MHz` probieren.
-- Der Rolling-Code-Zähler liegt im Flash (übersteht Neustart/OTA).
+- Der Rolling-Code-Zähler liegt im Flash (übersteht Neustart/OTA). In Versionen vor
+  dem 29.12.2026 begann er bei Adressen ab `0x800000` nach einem Neustart von vorn,
+  weil er sich den Speicherplatz mit der Position teilte.
 
 ## Credits & Lizenz
 

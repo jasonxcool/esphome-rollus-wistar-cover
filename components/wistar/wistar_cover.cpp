@@ -1,5 +1,6 @@
 #include "wistar_cover.h"
 #include "esphome/core/log.h"
+#include <cstdio>
 
 namespace esphome {
 namespace wistar {
@@ -12,11 +13,14 @@ static const int TE_BAS = 400;
 static const int PREAMBULE_PAIRES = 220;
 static const int SILENCE_APRES_PREAMBULE = 4060;
 static const int SILENCE_ENTRE_TRAMES = 6190;
-static const int REPETITIONS = 4;
 
-// Solange STOPP gehalten wird, kommt etwa alle 58 ms ein Telegramm. Erst eine
-// längere Pause bedeutet, dass die Taste losgelassen wurde.
-static const uint32_t STOP_RELEASE_GAP_MS = 250;
+// Dauer einer Aussendung (aus den Timings oben): Präambel bzw. ein Telegramm.
+static const uint32_t PREAMBLE_MS = 180;
+static const uint32_t FRAME_MS = 58;
+
+// Einmessen: kürzere Fahrten sind Doppelklicks, längere wurden vergessen.
+static const uint32_t CALIBRATION_MIN_MS = 3000;
+static const uint32_t CALIBRATION_MAX_MS = 180000;
 
 static void append_level(remote_base::RawTimings &t, bool on, int us) {
   int32_t v = on ? us : -us;
@@ -35,10 +39,22 @@ void WistarCover::setup() {
   else
     this->counter_ = this->initial_counter_;
 
+  this->load_durations_();
+
   // Letzte Position wiederherstellen (nur sinnvoll mit Laufzeiten)
-  this->pos_pref_ = global_preferences->make_preference<float>(0x57800000u | (this->address_ & 0xFFFFFF));
+  // Eigenes Präfix außerhalb der 24 Adressbits: Der frühere Schlüssel (0x578.....)
+  // fiel bei Adressen ab 0x800000 mit dem des Zählers zusammen, dadurch ging der
+  // Zähler beim Neustart verloren. Der alte Wert wird einmalig übernommen.
+  const uint32_t addr = this->address_ & 0xFFFFFF;
+  this->pos_pref_ = global_preferences->make_preference<float>(0x58000000u | addr);
   float pos;
-  if (this->has_durations_() && this->pos_pref_.load(&pos) && pos >= 0.0f && pos <= 1.0f)
+  bool loaded = this->pos_pref_.load(&pos);
+  if (!loaded) {
+    loaded = global_preferences->make_preference<float>(0x57800000u | addr).load(&pos);
+    if (loaded && pos >= 0.0f && pos <= 1.0f)
+      this->pos_pref_.save(&pos);
+  }
+  if (this->has_durations_() && loaded && pos >= 0.0f && pos <= 1.0f)
     this->position = pos;
   else
     this->position = this->has_durations_() ? cover::COVER_OPEN : 0.5f;
@@ -60,7 +76,8 @@ uint8_t WistarCover::next_counter_() {
 
 void WistarCover::save_position_() { this->pos_pref_.save(&this->position); }
 
-void WistarCover::build_timings_(uint8_t command, uint8_t counter, remote_base::RawTimings &t) {
+void WistarCover::build_timings_(uint8_t command, uint8_t counter, int repetitions,
+                                 remote_base::RawTimings &t) {
   uint8_t o[8];
   build_frame(command, this->address_, counter, o);
   t.clear();
@@ -70,7 +87,7 @@ void WistarCover::build_timings_(uint8_t command, uint8_t counter, remote_base::
       append_level(t, false, TE_BAS);
   }
   append_level(t, false, SILENCE_APRES_PREAMBULE);
-  for (int r = 0; r < REPETITIONS; r++) {
+  for (int r = 0; r < repetitions; r++) {
     append_level(t, true, TE_HAUT);
     append_level(t, false, TE_BAS);
     for (int i = 0; i < 64; i++) {
@@ -87,14 +104,14 @@ void WistarCover::build_timings_(uint8_t command, uint8_t counter, remote_base::
   }
 }
 
-void WistarCover::send_command_(uint8_t command, uint8_t counter) {
+void WistarCover::send_command_(uint8_t command, uint8_t counter, int repetitions) {
   if (this->transmitter_ == nullptr)
     return;
   // Kurz das Mithören unterdrücken, damit wir unsere eigene Aussendung nicht
   // als "Fernbedienungs-Befehl" wieder einlesen.
-  wistar_note_tx();
+  wistar_note_tx(PREAMBLE_MS + repetitions * FRAME_MS);
   remote_base::RawTimings timings;
-  this->build_timings_(command, counter, timings);
+  this->build_timings_(command, counter, repetitions, timings);
   auto call = this->transmitter_->transmit();
   call.get_data()->set_data(timings);
   call.get_data()->set_carrier_frequency(0);
@@ -146,14 +163,30 @@ void WistarCover::start_direction_(cover::CoverOperation dir) {
 }
 
 void WistarCover::loop() {
+  if (this->favorite_pending_ &&
+      millis() - this->favorite_sent_time_ >= PREAMBLE_MS + this->favorite_hold_time_) {
+    this->favorite_pending_ = false;
+    this->start_favorite_tracking_();
+  }
+
+  if (this->calibration_ != CALIBRATION_OFF && millis() - this->calibration_start_ > CALIBRATION_MAX_MS) {
+    this->cancel_pending_();
+    this->recompute_position_();
+    this->current_operation = cover::COVER_OPERATION_IDLE;
+    this->save_position_();
+    this->publish_state();
+  }
+
   if (this->current_operation == cover::COVER_OPERATION_IDLE)
     return;
 
   this->recompute_position_();
 
+  // Beim Einmessen beendet nur der Tastendruck die Fahrt, nicht die alte Laufzeit.
   const bool reached =
-      (this->current_operation == cover::COVER_OPERATION_OPENING && this->position >= this->target_position_) ||
-      (this->current_operation == cover::COVER_OPERATION_CLOSING && this->position <= this->target_position_);
+      this->calibration_ == CALIBRATION_OFF &&
+      ((this->current_operation == cover::COVER_OPERATION_OPENING && this->position >= this->target_position_) ||
+       (this->current_operation == cover::COVER_OPERATION_CLOSING && this->position <= this->target_position_));
 
   if (reached) {
     this->position = this->target_position_;
@@ -179,6 +212,7 @@ void WistarCover::loop() {
 }
 
 void WistarCover::control(const cover::CoverCall &call) {
+  this->cancel_pending_();
   if (call.get_stop()) {
     this->start_direction_(cover::COVER_OPERATION_IDLE);
     this->current_operation = cover::COVER_OPERATION_IDLE;
@@ -223,6 +257,7 @@ void WistarCover::control(const cover::CoverCall &call) {
 }
 
 void WistarCover::pair() {
+  this->cancel_pending_();
   uint8_t c1 = this->next_counter_();
   this->send_command_(CMD_APPAIRAGE, c1);
   ESP_LOGI(TAG, "ANLERNEN gestartet  adresse=0x%06X", static_cast<unsigned>(this->address_));
@@ -231,6 +266,134 @@ void WistarCover::pair() {
     this->send_command_(CMD_STOP, c2);
     ESP_LOGI(TAG, "ANLERNEN fertig     adresse=0x%06X", static_cast<unsigned>(this->address_));
   });
+}
+
+// --- Lieblingsposition senden ----------------------------------------------
+
+void WistarCover::go_favorite() {
+  this->cancel_pending_();
+  // Das erste STOPP hält eine laufende Fahrt an.
+  this->recompute_position_();
+  this->current_operation = cover::COVER_OPERATION_IDLE;
+  this->send_command_(CMD_STOP, this->next_counter_(), LONG_PRESS_FRAMES);
+  this->save_position_();
+  this->publish_state();
+  ESP_LOGI(TAG, "STOPP lang (Lieblingsposition)  adresse=0x%06X", static_cast<unsigned>(this->address_));
+  if (this->favorite_position_ < 0.0f) {
+    ESP_LOGW(TAG, "favorite_position fehlt, die Anzeige kann nicht mitlaufen");
+    return;
+  }
+  this->favorite_pending_ = true;
+  this->favorite_sent_time_ = millis();
+}
+
+void WistarCover::start_favorite_tracking_() {
+  if (this->favorite_position_ == this->position)
+    return;
+  this->passive_start_(this->favorite_position_ > this->position ? cover::COVER_OPERATION_OPENING
+                                                                 : cover::COVER_OPERATION_CLOSING,
+                       this->favorite_position_);
+}
+
+// --- Laufzeiten einmessen --------------------------------------------------
+
+void WistarCover::set_status_(const std::string &text) {
+  ESP_LOGI(TAG, "Einmessen: %s", text.c_str());
+#ifdef USE_TEXT_SENSOR
+  if (this->calibration_status_ != nullptr)
+    this->calibration_status_->publish_state(text);
+#endif
+}
+
+static std::string durations_text_(const char *prefix, uint32_t open, uint32_t close) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%s: auf %.1f s, zu %.1f s", prefix, open / 1000.0f, close / 1000.0f);
+  return buf;
+}
+
+void WistarCover::load_durations_() {
+  this->yaml_open_duration_ = this->open_duration_;
+  this->yaml_close_duration_ = this->close_duration_;
+  if (!this->has_durations_())
+    return;
+  this->dur_pref_ = global_preferences->make_preference<StoredDurations>(0x59000000u | (this->address_ & 0xFFFFFF));
+  StoredDurations d{};
+  if (this->dur_pref_.load(&d) && d.yaml_open == this->yaml_open_duration_ &&
+      d.yaml_close == this->yaml_close_duration_ && d.open >= CALIBRATION_MIN_MS && d.open <= CALIBRATION_MAX_MS &&
+      d.close >= CALIBRATION_MIN_MS && d.close <= CALIBRATION_MAX_MS) {
+    this->open_duration_ = d.open;
+    this->close_duration_ = d.close;
+    this->set_status_(durations_text_("Gemessen", d.open, d.close));
+  } else {
+    this->set_status_(durations_text_("Werte aus YAML", this->open_duration_, this->close_duration_));
+  }
+}
+
+void WistarCover::cancel_pending_() {
+  this->favorite_pending_ = false;
+  if (this->calibration_ == CALIBRATION_OFF)
+    return;
+  this->calibration_ = CALIBRATION_OFF;
+  this->set_status_("Abgebrochen, bisherige Laufzeiten gelten weiter");
+}
+
+void WistarCover::calibrate() {
+  if (!this->has_durations_()) {
+    ESP_LOGW(TAG, "Einmessen braucht open_duration und close_duration");
+    return;
+  }
+  const uint32_t now = millis();
+  const uint32_t elapsed = now - this->calibration_start_;
+
+  switch (this->calibration_) {
+    case CALIBRATION_OFF:
+      this->cancel_pending_();
+      this->calibration_ = CALIBRATION_GO_CLOSED;
+      this->target_position_ = cover::COVER_CLOSED;
+      this->start_direction_(cover::COVER_OPERATION_CLOSING);
+      this->set_status_("Schritt 1 von 3: drücken, sobald das Rollo ganz zu ist");
+      break;
+
+    case CALIBRATION_GO_CLOSED:
+      if (elapsed < 1000)
+        return;  // Doppelklick
+      this->position = cover::COVER_CLOSED;
+      this->calibration_ = CALIBRATION_MEASURE_OPEN;
+      this->target_position_ = cover::COVER_OPEN;
+      this->start_direction_(cover::COVER_OPERATION_OPENING);
+      this->set_status_("Schritt 2 von 3: drücken, sobald das Rollo ganz auf ist");
+      break;
+
+    case CALIBRATION_MEASURE_OPEN:
+      if (elapsed < CALIBRATION_MIN_MS)
+        return;
+      this->measured_open_ = elapsed;
+      this->position = cover::COVER_OPEN;
+      this->calibration_ = CALIBRATION_MEASURE_CLOSE;
+      this->target_position_ = cover::COVER_CLOSED;
+      this->start_direction_(cover::COVER_OPERATION_CLOSING);
+      this->set_status_("Schritt 3 von 3: drücken, sobald das Rollo ganz zu ist");
+      break;
+
+    case CALIBRATION_MEASURE_CLOSE: {
+      if (elapsed < CALIBRATION_MIN_MS)
+        return;
+      this->calibration_ = CALIBRATION_OFF;
+      this->open_duration_ = this->measured_open_;
+      this->close_duration_ = elapsed;
+      this->position = cover::COVER_CLOSED;
+      this->current_operation = cover::COVER_OPERATION_IDLE;
+      StoredDurations d{this->yaml_open_duration_, this->yaml_close_duration_, this->open_duration_,
+                        this->close_duration_};
+      this->dur_pref_.save(&d);
+      this->save_position_();
+      global_preferences->sync();
+      this->publish_state();
+      this->set_status_(durations_text_("Gemessen", d.open, d.close));
+      return;
+    }
+  }
+  this->calibration_start_ = now;
 }
 
 // --- Empfang (RX): Spiegeln der physischen Fernbedienung -------------------
@@ -256,7 +419,7 @@ void WistarCover::passive_start_(cover::CoverOperation dir, float target) {
 void WistarCover::handle_remote_stop_(uint32_t from) {
   const uint32_t now = millis();
   const bool same_press = this->stop_pressed_ && this->stop_from_ == from &&
-                          (now - this->stop_last_time_) < STOP_RELEASE_GAP_MS;
+                          (now - this->stop_last_time_) < RELEASE_GAP_MS;
   this->stop_last_time_ = now;
 
   if (!same_press) {
@@ -281,14 +444,11 @@ void WistarCover::handle_remote_stop_(uint32_t from) {
 
   ESP_LOGI(TAG, "FB STOPP lang -> gespeicherte Position %.0f%%  remote=0x%06X",
            this->favorite_position_ * 100.0f, static_cast<unsigned>(from));
-  if (this->favorite_position_ == this->position)
-    return;
-  this->passive_start_(this->favorite_position_ > this->position ? cover::COVER_OPERATION_OPENING
-                                                                 : cover::COVER_OPERATION_CLOSING,
-                       this->favorite_position_);
+  this->start_favorite_tracking_();
 }
 
 void WistarCover::apply_remote_command(uint8_t command, uint32_t from) {
+  this->cancel_pending_();
   if (command != CMD_STOP)
     this->stop_pressed_ = false;
   switch (command) {
@@ -318,6 +478,7 @@ void WistarCover::apply_remote_command(uint8_t command, uint32_t from) {
 
 static const char *const RX_TAG = "wistar.rx";
 static std::vector<WistarCover *> g_wistar_covers;
+static std::vector<WistarRemoteListener *> g_wistar_listeners;
 static std::vector<int32_t> g_rx_stream;
 static uint32_t g_suppress_rx_until = 0;
 
@@ -333,8 +494,10 @@ static const char *cmd_name_(uint8_t c) {
 
 void wistar_register_cover(WistarCover *cover) { g_wistar_covers.push_back(cover); }
 
-void wistar_note_tx() {
-  uint32_t until = millis() + 1000;  // TX-Burst (~0,5 s) + Sicherheitsmarge
+void wistar_register_listener(WistarRemoteListener *listener) { g_wistar_listeners.push_back(listener); }
+
+void wistar_note_tx(uint32_t duration_ms) {
+  uint32_t until = millis() + duration_ms + 600;  // Aussendung + Sicherheitsmarge
   if (until > g_suppress_rx_until)
     g_suppress_rx_until = until;
 }
@@ -454,7 +617,11 @@ void wistar_feed_rx(const std::vector<int32_t> &pulses) {
           ESP_LOGI(RX_TAG, "FB-Befehl %s von 0x%06X -> Cover spiegeln",
                    cmd_name_(command), static_cast<unsigned>(rx_addr));
           cov->apply_remote_command(command, rx_addr);
-        } else {
+        }
+        bool known = cov != nullptr;
+        for (auto *l : g_wistar_listeners)
+          known |= l->on_remote_frame(command, rx_addr);
+        if (!known) {
           ESP_LOGW(RX_TAG, "Unbekannte FB -> rxaddr: 0x%06X | Taste: %s",
                    static_cast<unsigned>(rx_addr), cmd_name_(command));
           ESP_LOGW(RX_TAG, ">>> Beim passenden cover 'remote_address: 0x%06X' eintragen.",

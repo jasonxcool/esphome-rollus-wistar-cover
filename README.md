@@ -37,6 +37,9 @@ feedback welcome.
 - ✅ Several remotes per shutter (`remote_address` accepts a list)
 - ✅ Recognizes a **long STOP press** on the remote and follows the move to the
   position stored in the motor (`favorite_position`)
+- ✅ **Moves to the stored position from Home Assistant** (`wistar.favorite`)
+- ✅ Reports **remote button presses as events**, short and long, for automations
+- ✅ **Measures the travel times** itself (`wistar.calibrate`)
 - ✅ Optional **position estimate** (0–100 %) from measured travel times
 - ✅ One ESP can drive many shutters (one `cover:` block each)
 - ✅ Built-in **sniffer**: press an unknown remote and the log prints the exact
@@ -239,8 +242,92 @@ component where that position is, and Home Assistant follows the move:
 - If Home Assistant starts moving on a slightly longer tap but the shutter does
   not, raise `favorite_hold_time`.
 
-This only mirrors the remote; the stored position cannot be set or triggered
+### Moving there from Home Assistant
+
+The `wistar.favorite` action sends a long STOP, just like the remote, so the
+motor moves to its stored position:
+
+```yaml
+button:
+  - platform: template
+    name: "Shutter 1 favorite"
+    on_press:
+      - wistar.favorite: rollo1
+```
+
+With `favorite_position` set, the position estimate follows the move. The stored
+position itself can only be changed the way the motor's manual describes, not
 from Home Assistant.
+
+## Remote buttons as events
+
+The `event` platform reports every button press of a physical remote to Home
+Assistant, so you can use the remote in automations. Add one block per key:
+
+```yaml
+event:
+  - platform: wistar
+    name: "Remote 1 stop"
+    remote_address: 0xYYYYYY
+    key: stop
+```
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `remote_address` | yes | your remote, same value as in the cover (a list is allowed) |
+| `key` | yes | `up`, `stop` or `down` |
+| `hold_time` | optional | from when a press counts as long, default `400ms` |
+
+| Event type | Meaning |
+|------------|---------|
+| `single_press` | short press, reported shortly after release |
+| `long_press_start` | the key is being held |
+| `long_press_end` | the key was released after a long press |
+
+These are Home Assistant's standard button events, so the button triggers work
+with them (Home Assistant 2026.12 or later):
+
+```yaml
+triggers:
+  - trigger: button.held
+    target:
+      entity_id: event.remote_1_stop
+```
+
+The remote still controls the shutter as before; the events come on top.
+
+## Measuring the travel times
+
+Instead of timing the shutter with a stopwatch, let the ESP measure it. Add
+`calibration_status` to the cover and a button with the `wistar.calibrate` action:
+
+```yaml
+cover:
+  - platform: wistar
+    # ...
+    open_duration: 25s         # starting values, still required
+    close_duration: 25s
+    calibration_status:
+      name: "Shutter 1 travel time"
+
+button:
+  - platform: template
+    name: "Shutter 1 calibrate"
+    on_press:
+      - wistar.calibrate: rollo1
+```
+
+1. Press the button. The shutter closes. Press again once it is fully closed.
+2. The shutter opens. Press again once it is fully open.
+3. The shutter closes. Press again once it is fully closed. Done.
+
+- `calibration_status` tells you the next step and then shows the result (the
+  texts are in German).
+- STOP or any other command cancels; the previous times stay in effect. A step
+  that takes longer than 3 minutes cancels as well.
+- The result is stored in flash and takes precedence over the YAML values until
+  you change `open_duration` or `close_duration` there.
+- Check `favorite_position` afterwards, since the percentage depends on the times.
 
 ## Config options (`cover:` platform `wistar`)
 
@@ -252,6 +339,7 @@ from Home Assistant.
 | `open_duration` / `close_duration` | optional | both or neither; enables the 0–100 % position estimate |
 | `favorite_position` | optional | percentage, e.g. `23%`: the position stored in the motor that a long STOP on the remote moves to. Needs `open_duration` / `close_duration`. |
 | `favorite_hold_time` | optional | how long STOP must be held to count as long, default `400ms` |
+| `calibration_status` | optional | text sensor that guides through [measuring the travel times](#measuring-the-travel-times) and shows the result |
 | `initial_counter` | optional | default `0x80` |
 
 ## Notes
@@ -264,7 +352,9 @@ from Home Assistant.
   pin). `begin_tx` / `begin_rx` flip the direction; `on_boot` starts in RX.
 - Position is time-based and `assumed_state`. Fully open/close to re-sync.
 - Frequency: `433.92MHz`. If a motor is stubborn, try `433.922MHz`.
-- The rolling-code counter is stored in flash (survives reboot/OTA).
+- The rolling-code counter is stored in flash (survives reboot/OTA). In versions
+  before December 29, 2026 it restarted after a reboot for addresses from
+  `0x800000` up, because it shared its storage slot with the position.
 
 ## Credits & license
 
